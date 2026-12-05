@@ -438,6 +438,8 @@ export function VeraApp() {
               <div className="h-full overflow-y-auto">
                 <div className="mx-auto max-w-[1200px] px-4 py-6 sm:px-6 lg:px-8">
                   <OverviewTab
+                    datasetId={dataset.dataset_id}
+                    datasetName={dataset.filename}
                     overview={overview}
                     loading={overviewLoading}
                     sheets={dataset.sheets}

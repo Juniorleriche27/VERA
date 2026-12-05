@@ -120,13 +120,20 @@ def _pick_column(columns: list[dict[str, Any]], role: str, hints: tuple[str, ...
     return str(candidates[0]["name"])
 
 
-def build_dataset_preview(frame: pd.DataFrame, *, max_rows: int = 12) -> dict[str, Any]:
-    """Return a clean JSON-safe table preview of the first rows."""
-    head = frame.head(max_rows)
+def build_dataset_preview(
+    frame: pd.DataFrame,
+    *,
+    max_rows: int = 12,
+    offset: int = 0,
+) -> dict[str, Any]:
+    """Return a clean JSON-safe table preview of a slice of rows."""
+    safe_offset = max(0, int(offset))
+    safe_limit = max(1, min(int(max_rows), 200))
+    window = frame.iloc[safe_offset : safe_offset + safe_limit]
     rows: list[dict[str, Any]] = []
-    for _, row in head.iterrows():
+    for _, row in window.iterrows():
         item: dict[str, Any] = {}
-        for col in head.columns:
+        for col in window.columns:
             val = row[col]
             if pd.isna(val):
                 item[str(col)] = None
@@ -145,6 +152,8 @@ def build_dataset_preview(frame: pd.DataFrame, *, max_rows: int = 12) -> dict[st
         "rows": rows,
         "total_rows": int(len(frame)),
         "shown_rows": len(rows),
+        "offset": safe_offset,
+        "limit": safe_limit,
     }
 
 

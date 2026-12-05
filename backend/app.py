@@ -518,10 +518,15 @@ def create_app(
         return {"deleted": True, "dataset_id": dataset_id}
 
     @app.get("/v1/datasets/{dataset_id}/preview")
-    def dataset_preview(dataset_id: str, request: Request) -> dict[str, Any]:
+    def dataset_preview(
+        dataset_id: str,
+        request: Request,
+        offset: int = Query(default=0, ge=0),
+        limit: int = Query(default=12, ge=1, le=200),
+    ) -> dict[str, Any]:
         ident = identity_verifier.resolve(request, require_auth=False)
         record = _get_dataset_record(dataset_id, owner_id=ident.user_id)
-        return build_dataset_preview(record["frame"])
+        return build_dataset_preview(record["frame"], max_rows=limit, offset=offset)
 
     @app.get("/v1/datasets/{dataset_id}/overview")
     def dataset_overview(

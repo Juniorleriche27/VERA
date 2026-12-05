@@ -5,6 +5,7 @@ import type {
   AuthIdentity,
   DatasetListItem,
   DatasetOverviewResponse,
+  DatasetPreview,
   DatasetUploadResponse,
   StudioCatalogResponse,
   StudioRunResult,
@@ -137,6 +138,19 @@ export const veraApi = {
     requestJson<{ deleted: boolean }>(`/v1/datasets/${encodeURIComponent(datasetId)}`, {
       method: "DELETE",
     }),
+
+  getPreview: (
+    datasetId: string,
+    opts?: { offset?: number; limit?: number }
+  ) => {
+    const params = new URLSearchParams();
+    if (opts?.offset !== undefined) params.set("offset", String(opts.offset));
+    if (opts?.limit !== undefined) params.set("limit", String(opts.limit));
+    const qs = params.toString() ? `?${params.toString()}` : "";
+    return requestJson<DatasetPreview>(
+      `/v1/datasets/${encodeURIComponent(datasetId)}/preview${qs}`
+    );
+  },
 
   getOverview: (
     datasetId: string,

@@ -1,17 +1,24 @@
 "use client";
 
+import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   Activity,
   AlertTriangle,
   CheckCircle2,
+  ChevronLeft,
+  ChevronRight,
   Database,
   FileSpreadsheet,
   Info,
   Loader2,
+  Maximize2,
+  Search,
   ShieldCheck,
   TrendingDown,
   TrendingUp,
+  X,
 } from "lucide-react";
+import { veraApi } from "@/lib/vera-api";
 import {
   Area,
   Bar,
@@ -32,6 +39,7 @@ import {
 } from "@/lib/format-fr";
 import type {
   DatasetOverviewResponse,
+  DatasetPreview,
   ExcelSheetMeta,
   KpiCardData,
 } from "@/types/vera";
@@ -58,6 +66,8 @@ function formatKpiPrimary(kpi: KpiCardData): string {
 }
 
 interface OverviewTabProps {
+  datasetId?: string;
+  datasetName?: string;
   overview: DatasetOverviewResponse;
   loading: boolean;
   sheets?: ExcelSheetMeta[];
@@ -73,7 +83,11 @@ interface OverviewTabProps {
   onAskSuggested: (question: string) => void;
 }
 
+const FULLSCREEN_PAGE_SIZE = 100;
+
 export function OverviewTab({
+  datasetId,
+  datasetName,
   overview,
   loading,
   sheets,
@@ -94,6 +108,77 @@ export function OverviewTab({
     highlights_fr,
     preview,
   } = overview;
+
+  const [previewFullscreen, setPreviewFullscreen] = useState(false);
+  const [fsPreview, setFsPreview] = useState<DatasetPreview | null>(null);
+  const [fsOffset, setFsOffset] = useState(0);
+  const [fsLoading, setFsLoading] = useState(false);
+  const [fsQuery, setFsQuery] = useState("");
+
+  const loadFullscreenPage = useCallback(
+    async (nextOffset: number) => {
+      if (!datasetId) {
+        setFsPreview(preview);
+        setFsOffset(0);
+        return;
+      }
+      setFsLoading(true);
+      try {
+        const data = await veraApi.getPreview(datasetId, {
+          offset: nextOffset,
+          limit: FULLSCREEN_PAGE_SIZE,
+        });
+        setFsPreview(data);
+        setFsOffset(data.offset ?? nextOffset);
+      } catch {
+        setFsPreview(preview);
+        setFsOffset(0);
+      } finally {
+        setFsLoading(false);
+      }
+    },
+    [datasetId, preview]
+  );
+
+  function openFullscreenPreview() {
+    setFsQuery("");
+    setPreviewFullscreen(true);
+    void loadFullscreenPage(0);
+  }
+
+  useEffect(() => {
+    if (!previewFullscreen) return;
+    const prevOverflow = document.body.style.overflow;
+    document.body.style.overflow = "hidden";
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setPreviewFullscreen(false);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.body.style.overflow = prevOverflow;
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [previewFullscreen]);
+
+  const activeFsPreview = fsPreview ?? preview;
+  const filteredFsRows = useMemo(() => {
+    const q = fsQuery.trim().toLowerCase();
+    if (!q) return activeFsPreview.rows;
+    return activeFsPreview.rows.filter((row) =>
+      activeFsPreview.columns.some((col) => {
+        const v = row[col];
+        return v !== null && v !== undefined && String(v).toLowerCase().includes(q);
+      })
+    );
+  }, [activeFsPreview, fsQuery]);
+
+  const fsTotalPages = Math.max(
+    1,
+    Math.ceil(activeFsPreview.total_rows / FULLSCREEN_PAGE_SIZE)
+  );
+  const fsCurrentPage = Math.floor(fsOffset / FULLSCREEN_PAGE_SIZE) + 1;
 
   const resolvedSheets = sheets?.length
     ? sheets
@@ -755,12 +840,21 @@ export function OverviewTab({
 
       {/* Preview Table */}
       <section className="card overflow-hidden" aria-label="Aperçu du tableau">
-        <div className="flex items-center justify-between border-b border-slate-100 px-5 py-3.5">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 px-5 py-3">
           <h2 className="flex items-center gap-2 text-xs font-bold uppercase tracking-wider text-slate-600">
             <Database size={14} className="text-slate-400" aria-hidden="true" />
             Aperçu ({preview.shown_rows} lignes sur{" "}
             {preview.total_rows.toLocaleString("fr-FR")})
           </h2>
+          <button
+            type="button"
+            onClick={openFullscreenPreview}
+            aria-label="Agrandir l'aperçu du tableau en plein écran"
+            className="no-print inline-flex min-h-[44px] items-center gap-1.5 rounded-xl border border-slate-200/90 bg-white px-3.5 text-xs font-semibold text-slate-700 transition hover:border-blue-300 hover:bg-blue-50/50 hover:text-[#1D4ED8] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1D4ED8] motion-reduce:transition-none"
+          >
+            <Maximize2 size={14} aria-hidden="true" />
+            <span>Plein écran</span>
+          </button>
         </div>
         <div className="overflow-x-auto">
           <table className="min-w-full divide-y divide-slate-100 text-left text-xs">
@@ -797,6 +891,171 @@ export function OverviewTab({
           </table>
         </div>
       </section>
+
+      {/* Fullscreen Preview Dialog */}
+      {previewFullscreen && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Aperçu plein écran du tableau de données"
+          className="no-print fixed inset-0 z-50 flex flex-col bg-white"
+        >
+          {/* Sticky Modal Header */}
+          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200/90 bg-white px-4 py-3 sm:px-6">
+            <div className="flex min-w-0 items-center gap-2.5">
+              <div className="flex size-9 shrink-0 items-center justify-center rounded-xl bg-blue-50 text-[#1D4ED8]">
+                <Database size={17} aria-hidden="true" />
+              </div>
+              <div className="min-w-0">
+                <h2 className="truncate text-sm font-bold text-slate-950">
+                  {datasetName || "Aperçu des données"}
+                  {resolvedActiveSheet ? ` · ${resolvedActiveSheet}` : ""}
+                </h2>
+                <p className="text-xs text-slate-600">
+                  Lignes{" "}
+                  {(activeFsPreview.total_rows === 0 ? 0 : fsOffset + 1).toLocaleString("fr-FR")}{" "}
+                  à{" "}
+                  {Math.min(
+                    fsOffset + activeFsPreview.shown_rows,
+                    activeFsPreview.total_rows
+                  ).toLocaleString("fr-FR")}{" "}
+                  sur {activeFsPreview.total_rows.toLocaleString("fr-FR")} ·{" "}
+                  {activeFsPreview.columns.length} colonnes
+                </p>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2.5">
+              <div className="relative">
+                <Search
+                  size={14}
+                  className="pointer-events-none absolute left-3 top-3.5 text-slate-400"
+                  aria-hidden="true"
+                />
+                <input
+                  type="search"
+                  value={fsQuery}
+                  onChange={(e) => setFsQuery(e.target.value)}
+                  placeholder="Filtrer cette page..."
+                  aria-label="Filtrer les lignes affichées"
+                  className="min-h-[44px] w-[200px] rounded-xl border border-slate-200 bg-slate-50/70 pl-9 pr-3 text-xs text-slate-900 placeholder:text-slate-500 focus:border-[#1D4ED8] focus:bg-white focus:outline-none focus:ring-2 focus:ring-[#1D4ED8]/20 sm:w-[240px]"
+                />
+              </div>
+
+              {fsTotalPages > 1 && (
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    disabled={fsLoading || fsOffset === 0}
+                    onClick={() =>
+                      void loadFullscreenPage(
+                        Math.max(0, fsOffset - FULLSCREEN_PAGE_SIZE)
+                      )
+                    }
+                    aria-label="Page précédente"
+                    className="inline-flex min-h-[44px] min-w-[44px] items-center justify-center rounded-xl border border-slate-200 bg-white text-slate-700 transition hover:border-blue-300 hover:text-[#1D4ED8] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1D4ED8] disabled:opacity-40 motion-reduce:transition-none"
+                  >
+                    <ChevronLeft size={16} aria-hidden="true" />
+                  </button>
+                  <span className="min-w-[82px] text-center text-xs font-semibold text-slate-700">
+                    Page {fsCurrentPage} / {fsTotalPages}
+                  </span>
+                  <button
+                    type="button"
+                    disabled={
+                      fsLoading ||
+                      fsOffset + FULLSCREEN_PAGE_SIZE >= activeFsPreview.total_rows
+                    }
+                    onClick={() =>
+                      void loadFullscreenPage(fsOffset + FULLSCREEN_PAGE_SIZE)
+                    }
+                    aria-label="Page suivante"
+                    className="inline-flex min-h-[44px] min-w-[44px] items-center justify-center rounded-xl border border-slate-200 bg-white text-slate-700 transition hover:border-blue-300 hover:text-[#1D4ED8] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1D4ED8] disabled:opacity-40 motion-reduce:transition-none"
+                  >
+                    <ChevronRight size={16} aria-hidden="true" />
+                  </button>
+                </div>
+              )}
+
+              <button
+                type="button"
+                onClick={() => setPreviewFullscreen(false)}
+                aria-label="Fermer le mode plein écran"
+                className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl bg-slate-900 px-4 text-xs font-semibold text-white transition hover:bg-slate-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1D4ED8] motion-reduce:transition-none"
+              >
+                <X size={15} aria-hidden="true" />
+                <span>Fermer</span>
+              </button>
+            </div>
+          </div>
+
+          {/* Fullscreen Scrollable Data Grid */}
+          <div className="relative min-h-0 flex-1 overflow-auto bg-white">
+            {fsLoading && (
+              <div className="sticky left-0 top-0 z-20 flex items-center justify-center gap-2 border-b border-blue-100 bg-blue-50/95 py-2 text-xs font-semibold text-[#1D4ED8]">
+                <Loader2
+                  size={14}
+                  className="animate-spin motion-reduce:animate-none"
+                  aria-hidden="true"
+                />
+                <span>Chargement des lignes...</span>
+              </div>
+            )}
+            <table className="min-w-full border-separate border-spacing-0 text-left text-xs">
+              <thead className="sticky top-0 z-10 bg-slate-50 text-slate-600 shadow-[0_1px_0_0_#E2E8F0]">
+                <tr>
+                  <th className="whitespace-nowrap border-b border-slate-200 bg-slate-50 px-4 py-3 text-right font-semibold text-slate-500">
+                    #
+                  </th>
+                  {activeFsPreview.columns.map((col) => (
+                    <th
+                      key={col}
+                      className="whitespace-nowrap border-b border-slate-200 bg-slate-50 px-4 py-3 font-semibold text-slate-700"
+                    >
+                      {col}
+                    </th>
+                  ))}
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100 bg-white">
+                {filteredFsRows.length === 0 ? (
+                  <tr>
+                    <td
+                      colSpan={activeFsPreview.columns.length + 1}
+                      className="px-6 py-12 text-center text-sm text-slate-500"
+                    >
+                      Aucune ligne ne correspond à « {fsQuery} » sur cette page.
+                    </td>
+                  </tr>
+                ) : (
+                  filteredFsRows.map((row, idx) => (
+                    <tr
+                      key={idx}
+                      className="transition-colors hover:bg-blue-50/35 motion-reduce:transition-none"
+                    >
+                      <td className="whitespace-nowrap border-b border-slate-100 px-4 py-2.5 text-right font-mono-code text-[11px] text-slate-400">
+                        {(fsOffset + idx + 1).toLocaleString("fr-FR")}
+                      </td>
+                      {activeFsPreview.columns.map((col) => (
+                        <td
+                          key={col}
+                          className="whitespace-nowrap border-b border-slate-100 px-4 py-2.5 text-slate-800"
+                        >
+                          {row[col] === null || row[col] === undefined
+                            ? "—"
+                            : typeof row[col] === "number"
+                              ? formatExactFr(row[col] as number)
+                              : String(row[col])}
+                        </td>
+                      ))}
+                    </tr>
+                  ))
+                )}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

@@ -156,6 +156,8 @@ export interface DatasetPreview {
   rows: Record<string, string | number | null>[];
   total_rows: number;
   shown_rows: number;
+  offset?: number;
+  limit?: number;
 }
 
 export interface DatasetOverviewResponse {
