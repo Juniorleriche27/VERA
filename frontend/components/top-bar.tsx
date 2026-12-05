@@ -1,13 +1,8 @@
 "use client";
 
-import {
-  LogIn,
-  Menu,
-  RefreshCw,
-  UserCheck,
-} from "lucide-react";
+import { Menu, RefreshCw } from "lucide-react";
+import { KoryxaUserControl } from "@/components/koryxa-user-control";
 import { VeraLogo } from "@/components/vera-logo";
-import { getKoryxaSignInUrl } from "@/lib/koryxa-auth";
 import { sourceLabelFr } from "@/lib/format-fr";
 import type {
   AuthIdentity,
@@ -21,6 +16,7 @@ interface TopBarProps {
   onRefreshSheet: () => void;
   onGoHome: () => void;
   onToggleMobileMenu?: () => void;
+  onSessionChange?: (signedIn: boolean) => void;
 }
 
 export function TopBar({
@@ -30,12 +26,8 @@ export function TopBar({
   onRefreshSheet,
   onGoHome,
   onToggleMobileMenu,
+  onSessionChange,
 }: TopBarProps) {
-  function handleKoryxaSignIn(e: React.MouseEvent<HTMLAnchorElement>) {
-    e.preventDefault();
-    window.location.href = getKoryxaSignInUrl(window.location.href);
-  }
-
   return (
     <header className="no-print sticky top-0 z-40 h-16 border-b border-slate-200/80 bg-white/90 backdrop-blur-md">
       <div className="mx-auto flex h-full max-w-[1160px] items-center justify-between gap-3 px-4 sm:px-6 lg:px-8">
@@ -100,21 +92,10 @@ export function TopBar({
             </button>
           )}
 
-          {identity?.authenticated ? (
-            <div className="inline-flex min-h-[40px] items-center gap-2 rounded-xl border border-emerald-200/80 bg-emerald-50/70 px-3 text-xs font-semibold text-emerald-800">
-              <UserCheck size={14} aria-hidden="true" />
-              <span>Compte KORYXA</span>
-            </div>
-          ) : (
-            <a
-              href={getKoryxaSignInUrl()}
-              onClick={handleKoryxaSignIn}
-              className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl bg-[#1D4ED8] px-3.5 text-xs font-semibold text-white shadow-xs transition hover:bg-[#1E40AF]"
-            >
-              <LogIn size={14} aria-hidden="true" />
-              <span>Connexion</span>
-            </a>
-          )}
+          <KoryxaUserControl
+            identity={identity}
+            onSessionChange={onSessionChange}
+          />
         </div>
       </div>
     </header>

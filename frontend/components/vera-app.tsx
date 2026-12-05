@@ -72,7 +72,7 @@ export function VeraApp() {
       .catch(() => {
         // Backend errors are surfaced cleanly on user action
       });
-    return () => {
+      return () => {
       active = false;
       controllerRef.current?.abort();
     };
@@ -313,6 +313,17 @@ export function VeraApp() {
     }
   }
 
+  const handleSessionChange = useCallback(() => {
+    void Promise.all([veraApi.authMe(), veraApi.listDatasets()])
+      .then(([me, rec]) => {
+        setIdentity(me);
+        setRecentDatasets(rec.datasets);
+      })
+      .catch(() => {
+        // ignore transient auth refresh error
+      });
+  }, []);
+
   return (
     <div
       className={
@@ -333,6 +344,7 @@ export function VeraApp() {
           setMobileMenuOpen(false);
         }}
         onToggleMobileMenu={() => setMobileMenuOpen((v) => !v)}
+        onSessionChange={handleSessionChange}
       />
 
       {!dataset || !overview ? (

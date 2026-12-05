@@ -1,4 +1,4 @@
-import { getStoredKoryxaToken } from "@/lib/koryxa-auth";
+import { resolveKoryxaToken } from "@/lib/koryxa-auth";
 import type {
   AnalysisEvent,
   AnalysisResponse,
@@ -24,9 +24,11 @@ export class VeraApiError extends Error {
   }
 }
 
-function authHeaders(extra?: Record<string, string>): Record<string, string> {
+async function authHeaders(
+  extra?: Record<string, string>
+): Promise<Record<string, string>> {
   const headers: Record<string, string> = { ...(extra || {}) };
-  const token = getStoredKoryxaToken();
+  const token = await resolveKoryxaToken();
   if (token) {
     headers.Authorization = `Bearer ${token}`;
   }
@@ -52,11 +54,12 @@ async function parseError(response: Response): Promise<string> {
 }
 
 async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
+  const headers = await authHeaders(
+    init?.headers as Record<string, string> | undefined
+  );
   const response = await fetch(`${API_BASE_URL}${path}`, {
     ...init,
-    headers: authHeaders(
-      init?.headers as Record<string, string> | undefined
-    ),
+    headers,
   });
   if (!response.ok) {
     throw new VeraApiError(await parseError(response), response.status);
@@ -91,7 +94,7 @@ export const veraApi = {
     const response = await fetch(`${API_BASE_URL}/datasets`, {
       method: "POST",
       body: form,
-      headers: authHeaders(),
+      headers: await authHeaders(),
     });
     if (!response.ok) {
       throw new VeraApiError(await parseError(response), response.status);
@@ -161,7 +164,7 @@ export const veraApi = {
   ): Promise<AnalysisResponse> => {
     const response = await fetch(`${API_BASE_URL}/v1/assistant/stream`, {
       method: "POST",
-      headers: authHeaders({ "Content-Type": "application/json" }),
+      headers: await authHeaders({ "Content-Type": "application/json" }),
       body: JSON.stringify({ dataset_id: datasetId, question }),
       signal,
     });
