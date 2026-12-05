@@ -1,12 +1,12 @@
 "use client";
 
 import {
-  BarChart3,
   LogIn,
   Menu,
   RefreshCw,
   UserCheck,
 } from "lucide-react";
+import { VeraLogo } from "@/components/vera-logo";
 import { getKoryxaSignInUrl } from "@/lib/koryxa-auth";
 import { sourceLabelFr } from "@/lib/format-fr";
 import type {
@@ -57,9 +57,7 @@ export function TopBar({
             className="flex min-h-[44px] items-center gap-2.5 rounded-xl pr-2 text-left transition hover:opacity-80"
             aria-label="Accueil VERA"
           >
-            <span className="flex size-9 items-center justify-center rounded-xl bg-[#1D4ED8] text-white shadow-xs">
-              <BarChart3 size={18} aria-hidden="true" />
-            </span>
+            <VeraLogo size={36} />
             <span className="flex items-baseline gap-1.5">
               <span className="text-[16px] font-bold tracking-tight text-slate-950">
                 VERA
