@@ -34,10 +34,17 @@ def _find_mentioned_column(
                 if hint in _normalize(str(col["name"])):
                     return str(col["name"])
     if role == "dimension":
-        for hint in ("canal", "channel", "produit", "product", "region", "segment", "categorie"):
-            for col in candidates:
+        low_card = [
+            c
+            for c in candidates
+            if 2 <= int(c.get("unique_count") or 2) <= 50
+        ]
+        pool = low_card if low_card else candidates
+        for hint in ("canal", "channel", "categorie", "segment", "pays", "region", "statut", "produit", "product"):
+            for col in pool:
                 if hint in _normalize(str(col["name"])):
                     return str(col["name"])
+        return str(pool[0]["name"])
     return str(candidates[0]["name"])
 
 
@@ -129,6 +136,36 @@ class LocalIntentPlanner:
                 "Analyse contrefactuelle bayésienne autour de la date indiquée.",
                 causal_bindings,
             )
+
+        # Correlation / relationship intent
+        if any(w in q_norm for w in ("correlation", "correlations", "correl", "lien entre", "relation entre")):
+            measure_cols = [str(c["name"]) for c in columns if c.get("role") == "measure" and c.get("name")]
+            mentioned_measures = [
+                m for m in measure_cols if _normalize(m) in q_norm or m.lower() in q_norm
+            ]
+            chosen_measures = mentioned_measures if len(mentioned_measures) >= 2 else measure_cols[:2]
+            if len(chosen_measures) >= 2:
+                corr_tool = (
+                    "pearson_correlation"
+                    if "pearson_correlation" in available
+                    else "spearman_correlation"
+                    if "spearman_correlation" in available
+                    else ""
+                )
+                if corr_tool:
+                    add(
+                        corr_tool,
+                        f"Mesurer la corrélation entre {chosen_measures[0]} et {chosen_measures[1]}.",
+                        "Analyse de liaison statistique demandée par l'utilisateur.",
+                        {"x_column": chosen_measures[0], "y_column": chosen_measures[1]},
+                    )
+                    if len(chosen_measures) >= 3:
+                        add(
+                            corr_tool,
+                            f"Mesurer la corrélation entre {chosen_measures[1]} et {chosen_measures[2]}.",
+                            "Analyse complémentaire sur la troisième variable mentionnée.",
+                            {"x_column": chosen_measures[1], "y_column": chosen_measures[2]},
+                        )
 
         # Fallback if the user asked a general/exploratory question
         if not traces:

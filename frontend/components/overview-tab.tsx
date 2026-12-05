@@ -5,6 +5,9 @@ import {
   AlertTriangle,
   CheckCircle2,
   Database,
+  FileSpreadsheet,
+  Info,
+  Loader2,
   ShieldCheck,
   TrendingDown,
   TrendingUp,
@@ -27,11 +30,41 @@ import {
   formatNumberFr,
   formatPercentFr,
 } from "@/lib/format-fr";
-import type { DatasetOverviewResponse } from "@/types/vera";
+import type {
+  DatasetOverviewResponse,
+  ExcelSheetMeta,
+  KpiCardData,
+} from "@/types/vera";
+
+function formatKpiPrimary(kpi: KpiCardData): string {
+  const isMean = kpi.primary_agg === "mean";
+  const raw = isMean ? kpi.mean : kpi.sum;
+  const colLow = kpi.column.toLowerCase();
+  const isUnitRatio =
+    isMean &&
+    (colLow.includes("pct") ||
+      colLow.includes("pourcent") ||
+      colLow.includes("taux") ||
+      colLow.includes("remise")) &&
+    kpi.min >= 0 &&
+    kpi.max <= 1;
+  if (isUnitRatio) {
+    return `${(raw * 100).toLocaleString("fr-FR", {
+      minimumFractionDigits: 1,
+      maximumFractionDigits: 1,
+    })} %`;
+  }
+  return formatNumberFr(raw);
+}
 
 interface OverviewTabProps {
   overview: DatasetOverviewResponse;
   loading: boolean;
+  sheets?: ExcelSheetMeta[];
+  activeSheet?: string | null;
+  warnings?: string[];
+  switchingSheet?: boolean;
+  onSwitchSheet?: (sheetName: string) => void;
   onSelectColumns: (next: {
     metric_column?: string;
     time_column?: string;
@@ -43,6 +76,11 @@ interface OverviewTabProps {
 export function OverviewTab({
   overview,
   loading,
+  sheets,
+  activeSheet,
+  warnings,
+  switchingSheet = false,
+  onSwitchSheet,
   onSelectColumns,
   onAskSuggested,
 }: OverviewTabProps) {
@@ -56,6 +94,19 @@ export function OverviewTab({
     highlights_fr,
     preview,
   } = overview;
+
+  const resolvedSheets = sheets?.length
+    ? sheets
+    : overview.dataset_meta?.sheets || [];
+  const resolvedActiveSheet =
+    activeSheet ?? overview.dataset_meta?.sheet_name ?? null;
+  const resolvedWarnings = warnings?.length
+    ? warnings
+    : overview.dataset_meta?.warnings || [];
+  const hasCautionWarning = resolvedWarnings.some((w) =>
+    w.startsWith("Attention :")
+  );
+  const recommendedDataSheet = resolvedSheets.find((s) => s.kind === "data");
 
   const tsData = (timeseries?.points || []).map((pt) => {
     const low = pt.lower;
@@ -79,6 +130,138 @@ export function OverviewTab({
 
   return (
     <div className="space-y-6">
+      {/* Multi-Sheet Excel Switcher */}
+      {resolvedSheets.length > 1 && onSwitchSheet && (
+        <section
+          aria-label="Onglets du classeur Excel"
+          className="card no-print p-4"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2 text-xs font-bold uppercase tracking-wider text-slate-600">
+              <FileSpreadsheet
+                size={15}
+                className="shrink-0 text-[#1D4ED8]"
+                aria-hidden="true"
+              />
+              <span>Onglets du classeur ({resolvedSheets.length})</span>
+            </div>
+            {switchingSheet && (
+              <span className="inline-flex items-center gap-1.5 text-xs font-medium text-[#1D4ED8]">
+                <Loader2
+                  size={13}
+                  className="animate-spin motion-reduce:animate-none"
+                  aria-hidden="true"
+                />
+                <span>Changement d&apos;onglet...</span>
+              </span>
+            )}
+          </div>
+
+          <div
+            role="tablist"
+            aria-label="Choisir l'onglet Excel à analyser"
+            className="mt-3 flex flex-wrap gap-2"
+          >
+            {resolvedSheets.map((sheet) => {
+              const isActive = sheet.name === resolvedActiveSheet;
+              const badgeLabel =
+                sheet.kind === "summary"
+                  ? "Synthèse"
+                  : sheet.kind === "dictionary"
+                    ? "Dictionnaire"
+                    : `${sheet.row_count.toLocaleString("fr-FR")} lignes`;
+              return (
+                <button
+                  key={sheet.name}
+                  type="button"
+                  role="tab"
+                  aria-selected={isActive}
+                  disabled={switchingSheet || loading}
+                  onClick={() => {
+                    if (!isActive) onSwitchSheet(sheet.name);
+                  }}
+                  className={`inline-flex min-h-[44px] max-w-full items-center gap-2 rounded-xl border px-3.5 py-2 text-xs font-semibold transition motion-reduce:transition-none disabled:opacity-60 ${
+                    isActive
+                      ? "border-[#1D4ED8] bg-[#1D4ED8] text-white shadow-2xs"
+                      : "border-slate-200 bg-white text-slate-700 hover:border-blue-300 hover:bg-blue-50/50 hover:text-[#1D4ED8]"
+                  }`}
+                >
+                  <span className="min-w-0 truncate">{sheet.name}</span>
+                  <span
+                    className={`shrink-0 whitespace-nowrap rounded-full px-2 py-0.5 text-[10px] font-semibold ${
+                      isActive
+                        ? "bg-white/20 text-white"
+                        : sheet.kind === "summary"
+                          ? "bg-amber-50 text-amber-800"
+                          : sheet.kind === "dictionary"
+                            ? "bg-slate-100 text-slate-600"
+                            : "bg-blue-50 text-[#1D4ED8]"
+                    }`}
+                  >
+                    {badgeLabel}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+        </section>
+      )}
+
+      {/* Ingestion Preparation & Sheet Warnings */}
+      {resolvedWarnings.length > 0 && (
+        <section
+          aria-label="Informations sur la préparation du fichier"
+          className={`rounded-2xl border px-4 py-3.5 text-xs ${
+            hasCautionWarning
+              ? "border-amber-300/80 bg-amber-50/90 text-amber-900"
+              : "border-slate-200/90 bg-white text-slate-700"
+          }`}
+        >
+          <div className="flex flex-wrap items-start justify-between gap-3">
+            <div className="flex min-w-0 flex-1 items-start gap-2.5">
+              {hasCautionWarning ? (
+                <AlertTriangle
+                  size={16}
+                  className="mt-0.5 shrink-0 text-amber-700"
+                  aria-hidden="true"
+                />
+              ) : (
+                <Info
+                  size={16}
+                  className="mt-0.5 shrink-0 text-[#1D4ED8]"
+                  aria-hidden="true"
+                />
+              )}
+              <ul className="space-y-1 leading-relaxed">
+                {resolvedWarnings.map((w) => (
+                  <li key={w} className="font-medium">
+                    {w}
+                  </li>
+                ))}
+              </ul>
+            </div>
+
+            {hasCautionWarning &&
+              recommendedDataSheet &&
+              recommendedDataSheet.name !== resolvedActiveSheet &&
+              onSwitchSheet && (
+                <button
+                  type="button"
+                  disabled={switchingSheet}
+                  onClick={() => onSwitchSheet(recommendedDataSheet.name)}
+                  className="inline-flex min-h-[44px] shrink-0 items-center gap-1.5 rounded-xl bg-amber-800 px-3.5 text-xs font-semibold text-white transition hover:bg-amber-900 motion-reduce:transition-none disabled:opacity-60"
+                >
+                  <span>
+                    Ouvrir « {recommendedDataSheet.name} » (
+                    {recommendedDataSheet.row_count.toLocaleString("fr-FR")}{" "}
+                    lignes)
+                  </span>
+                </button>
+              )}
+          </div>
+        </section>
+      )}
+
       {/* Column Controls Bar */}
       <section
         aria-label="Réglages des colonnes analysées"
@@ -88,7 +271,7 @@ export function OverviewTab({
           <div className="min-w-[170px] flex-1">
             <label
               htmlFor="ov-metric"
-              className="block text-[11px] font-semibold uppercase tracking-wider text-slate-500"
+              className="block text-[11px] font-semibold uppercase tracking-wider text-slate-600"
             >
               Indicateur principal
             </label>
@@ -103,7 +286,7 @@ export function OverviewTab({
                   group_column: selected.group_column || undefined,
                 })
               }
-              className="mt-1 min-h-[42px] w-full rounded-xl border border-slate-200 bg-white px-3 text-sm font-medium text-slate-900"
+              className="mt-1 min-h-[44px] w-full rounded-xl border border-slate-200 bg-white px-3 text-sm font-medium text-slate-900"
             >
               {available_columns.measures.map((col) => (
                 <option key={col} value={col}>
@@ -118,7 +301,7 @@ export function OverviewTab({
           <div className="min-w-[150px] flex-1">
             <label
               htmlFor="ov-time"
-              className="block text-[11px] font-semibold uppercase tracking-wider text-slate-500"
+              className="block text-[11px] font-semibold uppercase tracking-wider text-slate-600"
             >
               Colonne de date
             </label>
@@ -133,7 +316,7 @@ export function OverviewTab({
                   group_column: selected.group_column || undefined,
                 })
               }
-              className="mt-1 min-h-[42px] w-full rounded-xl border border-slate-200 bg-white px-3 text-sm font-medium text-slate-900"
+              className="mt-1 min-h-[44px] w-full rounded-xl border border-slate-200 bg-white px-3 text-sm font-medium text-slate-900"
             >
               {available_columns.times.map((col) => (
                 <option key={col} value={col}>
@@ -148,7 +331,7 @@ export function OverviewTab({
           <div className="min-w-[150px] flex-1">
             <label
               htmlFor="ov-group"
-              className="block text-[11px] font-semibold uppercase tracking-wider text-slate-500"
+              className="block text-[11px] font-semibold uppercase tracking-wider text-slate-600"
             >
               Segment / Catégorie
             </label>
@@ -163,7 +346,7 @@ export function OverviewTab({
                   group_column: e.target.value,
                 })
               }
-              className="mt-1 min-h-[42px] w-full rounded-xl border border-slate-200 bg-white px-3 text-sm font-medium text-slate-900"
+              className="mt-1 min-h-[44px] w-full rounded-xl border border-slate-200 bg-white px-3 text-sm font-medium text-slate-900"
             >
               {available_columns.dimensions.map((col) => (
                 <option key={col} value={col}>
@@ -210,15 +393,21 @@ export function OverviewTab({
             {kpis.slice(0, 4).map((kpi) => {
               const up = (kpi.change_percent ?? 0) > 0;
               const down = (kpi.change_percent ?? 0) < 0;
+              const isMean = kpi.primary_agg === "mean";
               return (
                 <article key={kpi.column} className="card p-5">
                   <div className="flex items-center justify-between gap-2">
-                    <span className="truncate text-[11px] font-semibold uppercase tracking-wider text-slate-500">
-                      {kpi.column}
-                    </span>
+                    <div className="flex min-w-0 items-center gap-1.5">
+                      <span className="truncate text-[11px] font-semibold uppercase tracking-wider text-slate-600">
+                        {kpi.column}
+                      </span>
+                      <span className="shrink-0 rounded-md bg-slate-100 px-1.5 py-0.5 text-[10px] font-semibold text-slate-600">
+                        {isMean ? "Moy." : "Total"}
+                      </span>
+                    </div>
                     {kpi.change_percent !== null && (
                       <span
-                        className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-semibold ${
+                        className={`inline-flex shrink-0 items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-semibold ${
                           up
                             ? "bg-emerald-50 text-emerald-700"
                             : down
@@ -232,18 +421,36 @@ export function OverviewTab({
                       </span>
                     )}
                   </div>
-                  <p className="metric-value mt-2 text-2xl font-bold text-slate-950">
-                    {formatNumberFr(kpi.sum)}
+                  <p
+                    title={formatExactFr(isMean ? kpi.mean : kpi.sum)}
+                    className="metric-value mt-2 text-2xl font-bold text-slate-950"
+                  >
+                    {formatKpiPrimary(kpi)}
                   </p>
                   <p className="mt-1.5 text-xs text-slate-500">
-                    Moy.{" "}
-                    <span className="metric-value font-semibold text-slate-700">
-                      {formatNumberFr(kpi.mean)}
-                    </span>{" "}
-                    · Méd.{" "}
-                    <span className="metric-value font-semibold text-slate-700">
-                      {formatNumberFr(kpi.median)}
-                    </span>
+                    {isMean ? (
+                      <>
+                        Méd.{" "}
+                        <span className="metric-value font-semibold text-slate-700">
+                          {formatNumberFr(kpi.median)}
+                        </span>{" "}
+                        · Min–Max{" "}
+                        <span className="metric-value font-semibold text-slate-700">
+                          {formatNumberFr(kpi.min)}–{formatNumberFr(kpi.max)}
+                        </span>
+                      </>
+                    ) : (
+                      <>
+                        Moy.{" "}
+                        <span className="metric-value font-semibold text-slate-700">
+                          {formatNumberFr(kpi.mean)}
+                        </span>{" "}
+                        · Méd.{" "}
+                        <span className="metric-value font-semibold text-slate-700">
+                          {formatNumberFr(kpi.median)}
+                        </span>
+                      </>
+                    )}
                   </p>
                 </article>
               );
@@ -482,15 +689,23 @@ export function OverviewTab({
                 </dd>
               </div>
               <div className="rounded-xl bg-slate-50 p-3">
-                <dt className="text-[11px] font-medium text-slate-500">
+                <dt className="text-[11px] font-medium text-slate-600">
                   Doublons
                 </dt>
                 <dd className="metric-value mt-1 text-base font-bold text-slate-950">
                   {quality.duplicate_rows}
                 </dd>
+                {quality.duplicate_column && quality.duplicate_rows > 0 && (
+                  <span
+                    title={`Identifiants dupliqués dans ${quality.duplicate_column}`}
+                    className="mt-0.5 block truncate text-[10px] font-medium text-amber-800"
+                  >
+                    {quality.duplicate_column}
+                  </span>
+                )}
               </div>
               <div className="rounded-xl bg-slate-50 p-3">
-                <dt className="text-[11px] font-medium text-slate-500">
+                <dt className="text-[11px] font-medium text-slate-600">
                   Aberrantes
                 </dt>
                 <dd className="metric-value mt-1 text-base font-bold text-slate-950">
@@ -498,6 +713,22 @@ export function OverviewTab({
                 </dd>
               </div>
             </dl>
+
+            {quality.missing_columns.length > 0 && (
+              <div className="mt-3 flex flex-wrap gap-1.5 border-t border-slate-100 pt-3">
+                {quality.missing_columns.slice(0, 4).map((mc) => (
+                  <span
+                    key={mc.column}
+                    className="inline-flex items-center gap-1 rounded-lg bg-slate-100 px-2 py-1 text-[11px] font-medium text-slate-700"
+                  >
+                    <span className="truncate">{mc.column}</span>
+                    <span className="font-semibold text-slate-900">
+                      ({mc.missing_count.toLocaleString("fr-FR")} vides)
+                    </span>
+                  </span>
+                ))}
+              </div>
+            )}
           </section>
 
           {overview.suggested_questions.length > 0 && (
@@ -511,7 +742,7 @@ export function OverviewTab({
                     key={q}
                     type="button"
                     onClick={() => onAskSuggested(q)}
-                    className="min-h-[42px] w-full rounded-xl border border-slate-200/80 bg-slate-50/60 px-3.5 py-2.5 text-left text-xs font-medium text-slate-700 transition hover:border-blue-300 hover:bg-blue-50/50 hover:text-[#1D4ED8]"
+                    className="min-h-[44px] w-full rounded-xl border border-slate-200/80 bg-slate-50/60 px-3.5 py-2.5 text-left text-xs font-medium text-slate-700 transition hover:border-blue-300 hover:bg-blue-50/50 hover:text-[#1D4ED8] motion-reduce:transition-none"
                   >
                     {q}
                   </button>

@@ -61,14 +61,22 @@ export function TopBar({
           </button>
 
           {dataset && (
-            <div className="hidden min-w-0 items-center gap-2.5 border-l border-slate-200/80 pl-3.5 md:flex">
-              <span className="max-w-[230px] truncate text-xs font-semibold text-slate-800">
+            <div className="hidden min-w-0 items-center gap-2 border-l border-slate-200/80 pl-3.5 md:flex">
+              <span className="max-w-[210px] truncate text-xs font-semibold text-slate-800">
                 {dataset.filename}
               </span>
-              <span className="rounded-full bg-slate-100 px-2.5 py-0.5 text-[11px] font-medium text-slate-600">
+              <span className="shrink-0 whitespace-nowrap rounded-full bg-slate-100 px-2.5 py-0.5 text-[11px] font-medium text-slate-700">
                 {sourceLabelFr(dataset.source_type)}
               </span>
-              <span className="text-xs text-slate-400">
+              {dataset.sheet_name && (
+                <span
+                  title={`Onglet actif : ${dataset.sheet_name}`}
+                  className="max-w-[150px] truncate rounded-full border border-blue-200/80 bg-blue-50/70 px-2.5 py-0.5 text-[11px] font-semibold text-[#1D4ED8]"
+                >
+                  {dataset.sheet_name}
+                </span>
+              )}
+              <span className="shrink-0 whitespace-nowrap text-xs font-medium text-slate-500">
                 {dataset.profile.row_count.toLocaleString("fr-FR")} lignes
               </span>
             </div>

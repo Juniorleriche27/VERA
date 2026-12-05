@@ -190,8 +190,9 @@ class KnowliaPlanner:
             "et intervention_date (si causal) dans 'bindings', JAMAIS dans 'parameters'.\n"
             "6. Pour linear_trend, one_way_anova, kruskal_wallis_test, 'parameters' DOIT être {}.\n"
             "7. Pour one_way_anova, kruskal_wallis_test, mann_whitney_u_test, mets grouping_column et value_column "
-            "dans 'bindings'.\n"
-            "8. Format JSON attendu :\n"
+            "dans 'bindings' (choisis uniquement une colonne catégorielle à faible cardinalité unique_count <= 30, JAMAIS un identifiant unique comme ID_Commande ou Client_ID).\n"
+            "8. Pour pearson_correlation ou spearman_correlation, mets x_column et y_column (deux colonnes numériques distinctes) dans 'bindings' et {} dans 'parameters'.\n"
+            "9. Format JSON attendu :\n"
             '{"assistant_content": "Courte explication du plan en français", '
             '"tool_calls": [{"call_id": "call-1", "tool": "nom_outil", '
             '"objective": "Objectif analytique", "reason": "Pourquoi cet outil", '
@@ -455,6 +456,19 @@ def build_deterministic_french_brief(brief_dict: Mapping[str, Any]) -> dict[str,
                     + (f", médiane = {_fmt_fr(median)}" if isinstance(median, (int, float)) else "")
                     + "."
                 )
+
+        elif tool in {"pearson_correlation", "spearman_correlation"}:
+            r = payload.get("coefficient")
+            n = payload.get("sample_size")
+            if isinstance(r, (int, float)):
+                strength = "forte" if abs(r) >= 0.7 else "modérée" if abs(r) >= 0.4 else "faible"
+                direction = "positive" if r >= 0 else "négative"
+                headlines.append(f"Corrélation {strength} ({direction}) confirmée")
+                findings_fr.append(
+                    f"Coefficient de corrélation r = {_fmt_fr(r)}"
+                    + (f" calculé sur {_fmt_fr(n)} observations." if isinstance(n, (int, float)) else ".")
+                )
+                caveats_fr.append("Une corrélation statistique mesure une évolution conjointe, pas un lien de cause à effet.")
 
     if not headlines:
         headlines = ["Analyse vérifiée terminée avec succès"]

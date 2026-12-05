@@ -88,10 +88,16 @@ export const veraApi = {
       method: "POST",
     }),
 
-  uploadDataset: async (file: File): Promise<DatasetUploadResponse> => {
+  uploadDataset: async (
+    file: File,
+    sheetName?: string
+  ): Promise<DatasetUploadResponse> => {
     const form = new FormData();
     form.append("file", file);
-    const response = await fetch(`${API_BASE_URL}/datasets`, {
+    if (sheetName) {
+      form.append("sheet_name", sheetName);
+    }
+    const response = await fetch(`${API_BASE_URL}/v1/datasets/upload`, {
       method: "POST",
       body: form,
       headers: await authHeaders(),
@@ -101,6 +107,16 @@ export const veraApi = {
     }
     return (await response.json()) as DatasetUploadResponse;
   },
+
+  switchExcelSheet: (datasetId: string, sheetName: string) =>
+    requestJson<DatasetUploadResponse>(
+      `/v1/datasets/${encodeURIComponent(datasetId)}/sheet`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ sheet_name: sheetName }),
+      }
+    ),
 
   importGoogleSheet: (url: string, name?: string) =>
     requestJson<DatasetUploadResponse>("/v1/datasets/google-sheets", {

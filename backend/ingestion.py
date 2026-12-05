@@ -14,10 +14,14 @@ import csv
 from dataclasses import dataclass, field
 from io import BytesIO, StringIO
 import re
+import unicodedata
 from typing import Any
 from urllib.parse import parse_qs, urlparse
+import xml.etree.ElementTree as ET
+import zipfile
 
 import httpx
+import openpyxl
 import pandas as pd
 
 from backend.data_preparation import DatasetPreparationError, prepare_dataset
@@ -78,6 +82,66 @@ _FR_DATE_RE = re.compile(
 _THOUSANDS_DOT_RE = re.compile(r"^[+-]?\d{1,3}(?:\.\d{3})+$")
 _THOUSANDS_COMMA_RE = re.compile(r"^[+-]?\d{1,3}(?:,\d{3})+$")
 
+_SUMMARY_SHEET_HINTS = (
+    "synthese",
+    "summary",
+    "dashboard",
+    "tableau de bord",
+    "sommaire",
+    "accueil",
+    "resume",
+    "bilan",
+    "kpi",
+    "overview",
+    "recap",
+    "vue d'ensemble",
+)
+_DICTIONARY_SHEET_HINTS = (
+    "dictionnaire",
+    "dictionary",
+    "lexique",
+    "glossaire",
+    "metadata",
+    "metadonnees",
+    "readme",
+    "notice",
+    "mode d'emploi",
+    "instructions",
+    "legende",
+)
+_TOTAL_ROW_LABELS = frozenset(
+    {"total", "grand total", "sous-total", "sous total", "total general", "totaux", "somme"}
+)
+
+
+def _norm_ascii(text: str) -> str:
+    decomposed = unicodedata.normalize("NFKD", str(text))
+    stripped = "".join(ch for ch in decomposed if not unicodedata.combining(ch))
+    return re.sub(r"[\s_\-]+", " ", stripped.lower()).strip()
+
+
+@dataclass(frozen=True, slots=True)
+class ExcelSheetCandidate:
+    name: str
+    kind: str  # "data" | "summary" | "dictionary" | "empty"
+    header_row: int
+    row_count: int
+    column_count: int
+    merged_ranges_count: int
+    disjoint_blocks: int
+    block_nrows: int | None
+    score: float
+
+    def to_metadata(self) -> dict[str, Any]:
+        return {
+            "name": self.name,
+            "kind": self.kind,
+            "row_count": self.row_count,
+            "column_count": self.column_count,
+            "merged_ranges_count": self.merged_ranges_count,
+            "disjoint_blocks": self.disjoint_blocks,
+        }
+
 
 @dataclass(frozen=True, slots=True)
 class IngestedDataset:
@@ -87,6 +151,7 @@ class IngestedDataset:
     source_url: str | None = None
     warnings: tuple[str, ...] = field(default_factory=tuple)
     sheet_name: str | None = None
+    sheets: tuple[dict[str, Any], ...] = field(default_factory=tuple)
 
 
 def _decode_csv_bytes(raw: bytes) -> str:
@@ -124,41 +189,280 @@ def _detect_delimiter(sample_text: str) -> str:
         return ","
 
 
-def _detect_excel_header_row(raw_sheet: pd.DataFrame) -> int:
-    """Detect the real table header row when an Excel file starts with title/banner rows."""
-    max_scan = min(15, len(raw_sheet))
-    if max_scan <= 1:
-        return 0
+def _is_non_empty_cell(value: Any) -> bool:
+    return value is not None and not (isinstance(value, float) and pd.isna(value)) and str(value).strip() != ""
 
+
+def _row_looks_like_header_cells(cells: list[Any]) -> bool:
+    non_null = [v for v in cells if _is_non_empty_cell(v)]
+    if len(non_null) < 2:
+        return False
+    text_count = sum(
+        1 for v in non_null if isinstance(v, str) and _try_parse_numeric_string(v) is None
+    )
+    unique_ratio = len({str(v).strip().casefold() for v in non_null}) / len(non_null)
+    return text_count == len(non_null) and unique_ratio >= 0.9
+
+
+def _extract_xlsx_merged_ranges_by_sheet(raw: bytes, sheet_names: list[str]) -> dict[str, list[tuple[int, int, int, int]]]:
+    """Extract (min_row, min_col, max_row, max_col) merged ranges directly from xlsx XML in <1ms."""
+    result: dict[str, list[tuple[int, int, int, int]]] = {name: [] for name in sheet_names}
+    try:
+        from openpyxl.utils.cell import range_boundaries
+
+        with zipfile.ZipFile(BytesIO(raw), "r") as zf:
+            names_in_zip = set(zf.namelist())
+            for idx, sname in enumerate(sheet_names, start=1):
+                xml_path = f"xl/worksheets/sheet{idx}.xml"
+                if xml_path not in names_in_zip:
+                    continue
+                xml_bytes = zf.read(xml_path)
+                if b"mergeCell" not in xml_bytes:
+                    continue
+                for match in re.finditer(rb'<mergeCell\b[^>]*\bref="([A-Z0-9:]+)"', xml_bytes):
+                    ref = match.group(1).decode("ascii", errors="ignore")
+                    min_col, min_row, max_col, max_row = range_boundaries(ref)
+                    result[sname].append((int(min_row), int(min_col), int(max_row), int(max_col)))
+    except Exception:
+        pass
+    return result
+
+
+def _inspect_excel_worksheet(
+    ws: Any,
+    sheet_name: str,
+    xml_merged_ranges: list[tuple[int, int, int, int]] | None = None,
+) -> ExcelSheetCandidate:
+    """Inspect an openpyxl worksheet structure without loading 25k+ rows into pandas upfront."""
+    max_row = int(ws.max_row or 0)
+    max_col = int(ws.max_column or 0)
+    if max_row == 0 or max_col == 0:
+        return ExcelSheetCandidate(
+            name=sheet_name,
+            kind="empty",
+            header_row=0,
+            row_count=0,
+            column_count=0,
+            merged_ranges_count=0,
+            disjoint_blocks=0,
+            block_nrows=None,
+            score=-1.0,
+        )
+
+    scan_limit = max_row if max_row <= 200 else 120
+    sample_rows: list[list[Any]] = [
+        list(r[: min(max_col, 80)])
+        for r in ws.iter_rows(min_row=1, max_row=scan_limit, values_only=True)
+    ]
+    if not any(any(_is_non_empty_cell(v) for v in r) for r in sample_rows):
+        return ExcelSheetCandidate(
+            name=sheet_name,
+            kind="empty",
+            header_row=0,
+            row_count=0,
+            column_count=0,
+            merged_ranges_count=0,
+            disjoint_blocks=0,
+            block_nrows=None,
+            score=-1.0,
+        )
+
+    if xml_merged_ranges is not None:
+        merged_tuples = xml_merged_ranges
+    else:
+        raw_ranges = list(ws.merged_cells.ranges) if getattr(ws, "merged_cells", None) else []
+        merged_tuples = [
+            (int(r.min_row), int(r.min_col), int(r.max_row), int(r.max_col))
+            for r in raw_ranges
+        ]
+    merged_count = len(merged_tuples)
+
+    # Identify KPI card rows where >= 2 separate horizontal merges appear on the same row
+    kpi_merged_rows: set[int] = set()
+    for r_idx_1 in range(1, min(30, scan_limit + 1)):
+        horiz_on_row = [
+            (min_r, min_c, max_r, max_c)
+            for (min_r, min_c, max_r, max_c) in merged_tuples
+            if min_r <= r_idx_1 <= max_r and max_c > min_c
+        ]
+        if len(horiz_on_row) >= 2:
+            kpi_merged_rows.add(r_idx_1 - 1)
+
+    # Detect best tabular header row in top 20 rows, skipping KPI-merged rows
+    header_scan = min(20, len(sample_rows))
     best_row = 0
-    best_score = -1.0
-    for idx in range(max_scan):
-        row = raw_sheet.iloc[idx]
-        non_null = [v for v in row.tolist() if pd.notna(v) and str(v).strip() != ""]
-        if len(non_null) < 2:
+    best_header_score = -1.0
+    for idx in range(header_scan):
+        if idx in kpi_merged_rows:
             continue
-        # Header rows are mostly non-numeric text labels and distinct
+        row = sample_rows[idx]
+        populated_positions = [i for i, v in enumerate(row) if _is_non_empty_cell(v)]
+        if len(populated_positions) < 2:
+            continue
+        non_null = [row[i] for i in populated_positions]
+        span_len = populated_positions[-1] - populated_positions[0] + 1
+        interior_holes = span_len - len(populated_positions)
+        hole_ratio = interior_holes / max(1, span_len)
+
         text_count = sum(
             1
             for v in non_null
             if isinstance(v, str) and _try_parse_numeric_string(v) is None
         )
         unique_ratio = len({str(v).strip().casefold() for v in non_null}) / len(non_null)
-        # Check that at least one following row also has >= 2 populated cells
+
         has_data_below = False
-        if idx + 1 < len(raw_sheet):
-            below = raw_sheet.iloc[idx + 1]
-            below_non_null = sum(
-                1 for v in below.tolist() if pd.notna(v) and str(v).strip() != ""
-            )
+        if idx + 1 < len(sample_rows) and (idx + 1) not in kpi_merged_rows:
+            below_non_null = sum(1 for v in sample_rows[idx + 1] if _is_non_empty_cell(v))
             has_data_below = below_non_null >= max(2, len(non_null) // 2)
-        score = len(non_null) * 2.0 + text_count * 1.5 + unique_ratio * 2.0 + (3.0 if has_data_below else 0.0)
-        # Small preference for earlier rows when scores tie
-        score -= idx * 0.05
-        if score > best_score:
-            best_score = score
+
+        score = (
+            len(non_null) * 2.0
+            + text_count * 1.5
+            + unique_ratio * 2.0
+            + (3.0 if has_data_below else 0.0)
+            - idx * 0.05
+        )
+        # Penalize sparse KPI-like rows that alternate label / blank / label / blank
+        if hole_ratio > 0.30:
+            score -= hole_ratio * 12.0
+
+        if score > best_header_score:
+            best_header_score = score
             best_row = idx
-    return best_row
+
+    header_cells = sample_rows[best_row] if best_row < len(sample_rows) else []
+    header_non_null = [str(v).strip() for v in header_cells if _is_non_empty_cell(v)]
+    col_count = max(len(header_non_null), 1)
+
+    # Analyze contiguous table blocks after best_row
+    blocks: list[tuple[int, int]] = []  # (start_idx, end_idx_exclusive)
+    cur_start: int | None = None
+    for idx in range(best_row + 1, len(sample_rows)):
+        if idx in kpi_merged_rows:
+            if cur_start is not None:
+                blocks.append((cur_start, idx))
+                cur_start = None
+            continue
+        if any(_is_non_empty_cell(v) for v in sample_rows[idx]):
+            if cur_start is None:
+                cur_start = idx
+        else:
+            if cur_start is not None:
+                blocks.append((cur_start, idx))
+                cur_start = None
+    if cur_start is not None:
+        blocks.append((cur_start, len(sample_rows)))
+
+    # Distinguish true disjoint stacked tables (e.g. a second header row or Total before blank gap)
+    disjoint_tables = 1 if blocks else 0
+    block_nrows: int | None = None
+    if len(blocks) >= 2:
+        first_start, first_end = blocks[0]
+        last_row_first = sample_rows[first_end - 1]
+        first_non_empty_last = next(
+            (_norm_ascii(str(v)) for v in last_row_first if _is_non_empty_cell(v)),
+            "",
+        )
+        second_first_row = sample_rows[blocks[1][0]]
+        if (
+            first_non_empty_last in _TOTAL_ROW_LABELS
+            or _row_looks_like_header_cells(second_first_row)
+            or len(kpi_merged_rows) > 0
+        ):
+            disjoint_tables = len(blocks)
+            block_nrows = first_end - (best_row + 1)
+
+    if block_nrows is not None:
+        est_rows = max(0, block_nrows)
+        # Exclude trailing Total row from estimated clean rows
+        last_in_block = sample_rows[best_row + block_nrows]
+        first_lbl = next((_norm_ascii(str(v)) for v in last_in_block if _is_non_empty_cell(v)), "")
+        if first_lbl in _TOTAL_ROW_LABELS and est_rows >= 2:
+            est_rows -= 1
+    elif max_row <= scan_limit:
+        est_rows = sum(
+            1
+            for r in sample_rows[best_row + 1 :]
+            if any(_is_non_empty_cell(v) for v in r)
+        )
+    else:
+        est_rows = max(0, max_row - (best_row + 1))
+
+    norm_name = _norm_ascii(sheet_name)
+    norm_headers = {_norm_ascii(h) for h in header_non_null}
+
+    is_dict_headers = (
+        len(norm_headers & {"colonne", "column", "champ", "field", "variable"}) >= 1
+        and len(norm_headers & {"description", "definition", "signification", "type", "type attendu"}) >= 1
+        and est_rows <= 250
+    )
+    is_dict = any(h in norm_name for h in _DICTIONARY_SHEET_HINTS) or is_dict_headers
+
+    has_summary_structure = (
+        len(kpi_merged_rows) >= 1
+        or disjoint_tables >= 2
+        or (merged_count >= 4 and est_rows <= 60)
+    )
+    is_summary = (
+        not is_dict
+        and (
+            has_summary_structure
+            or (any(h in norm_name for h in _SUMMARY_SHEET_HINTS) and est_rows <= 250)
+        )
+    )
+
+    if est_rows == 0:
+        kind = "empty"
+        sheet_score = -1.0
+    elif is_dict:
+        kind = "dictionary"
+        sheet_score = 1_000.0 + float(est_rows)
+    elif is_summary:
+        kind = "summary"
+        sheet_score = 10_000.0 + float(est_rows * max(1, min(col_count, 15)))
+    else:
+        kind = "data"
+        sheet_score = 1_000_000.0 + float(est_rows * max(2, min(col_count, 25)))
+
+    return ExcelSheetCandidate(
+        name=sheet_name,
+        kind=kind,
+        header_row=best_row,
+        row_count=est_rows,
+        column_count=col_count,
+        merged_ranges_count=merged_count,
+        disjoint_blocks=disjoint_tables,
+        block_nrows=block_nrows,
+        score=sheet_score,
+    )
+
+
+def _strip_summary_total_rows(frame: pd.DataFrame, warnings: list[str]) -> pd.DataFrame:
+    """Drop trailing 'Total' / 'Grand Total' summary rows so aggregates are never double-counted."""
+    if len(frame) < 2 or len(frame.columns) == 0:
+        return frame
+    keep_mask: list[bool] = []
+    dropped = 0
+    for idx in range(len(frame)):
+        row = frame.iloc[idx]
+        first_text = ""
+        for val in row.tolist():
+            if _is_non_empty_cell(val):
+                if isinstance(val, str) and _try_parse_numeric_string(val) is None:
+                    first_text = _norm_ascii(val)
+                break
+        if first_text in _TOTAL_ROW_LABELS and idx >= len(frame) - 2:
+            keep_mask.append(False)
+            dropped += 1
+        else:
+            keep_mask.append(True)
+    if dropped > 0 and any(keep_mask):
+        warnings.append(
+            f"{dropped} ligne(s) récapitulative(s) « Total » exclue(s) automatiquement pour éviter tout double comptage."
+        )
+        return frame.loc[keep_mask].reset_index(drop=True)
+    return frame
 
 
 def _clean_and_deduplicate_columns(frame: pd.DataFrame, warnings: list[str]) -> pd.DataFrame:
@@ -267,6 +571,12 @@ def _coerce_numeric_columns(frame: pd.DataFrame, warnings: list[str]) -> pd.Data
         sample_str = non_null.astype(str).head(25)
         if sample_str.str.contains(r"\d{2,4}[-/]\d{1,2}[-/]\d{2,4}", regex=True).mean() >= 0.5:
             continue
+        # Fast pre-check on up to 100 evenly spaced values before scanning 25k+ rows
+        if len(non_null) > 120:
+            step = max(1, len(non_null) // 100)
+            quick_sample = non_null.iloc[::step].head(100)
+            if float(quick_sample.map(_try_parse_numeric_string).notna().mean()) < 0.6:
+                continue
         parsed = non_null.map(_try_parse_numeric_string)
         success_rate = float(parsed.notna().mean())
         if success_rate >= 0.9:
@@ -386,10 +696,12 @@ def _finalize_frame(
     source_type: str,
     source_url: str | None = None,
     sheet_name: str | None = None,
+    sheets: list[dict[str, Any]] | tuple[dict[str, Any], ...] = (),
     initial_warnings: list[str] | None = None,
 ) -> IngestedDataset:
     warnings: list[str] = list(initial_warnings or [])
     cleaned = _clean_and_deduplicate_columns(frame, warnings)
+    cleaned = _strip_summary_total_rows(cleaned, warnings)
     if cleaned.empty or len(cleaned.columns) == 0:
         raise IngestionError("Dataset must contain at least one row and one column.")
     cleaned = _coerce_temporal_columns(cleaned, warnings)
@@ -405,10 +717,16 @@ def _finalize_frame(
         source_url=source_url,
         warnings=tuple(warnings),
         sheet_name=sheet_name,
+        sheets=tuple(sheets),
     )
 
 
-def parse_tabular_upload(filename: str, raw: bytes) -> IngestedDataset:
+def parse_tabular_upload(
+    filename: str,
+    raw: bytes,
+    *,
+    sheet_name: str | None = None,
+) -> IngestedDataset:
     """Parse an uploaded CSV or Excel (.xlsx) dataset with FR/EN real-world tolerance."""
     clean_name = (filename or "dataset.csv").strip() or "dataset.csv"
     lower = clean_name.lower()
@@ -424,36 +742,115 @@ def parse_tabular_upload(filename: str, raw: bytes) -> IngestedDataset:
         warnings: list[str] = []
         try:
             excel = pd.ExcelFile(BytesIO(raw), engine="openpyxl")
-            chosen_sheet: str | None = None
-            frame: pd.DataFrame | None = None
-            for sheet in excel.sheet_names:
-                raw_sheet = pd.read_excel(excel, sheet_name=sheet, header=None)
-                if raw_sheet.dropna(how="all").empty:
-                    continue
-                header_row = _detect_excel_header_row(raw_sheet)
-                candidate = pd.read_excel(excel, sheet_name=sheet, header=header_row)
-                if not candidate.dropna(how="all").empty and len(candidate.columns) > 0:
-                    chosen_sheet = str(sheet)
-                    frame = candidate
-                    if header_row > 0:
-                        warnings.append(
-                            f"En-tête détecté automatiquement à la ligne {header_row + 1} ({header_row} ligne(s) d'en-tête ignorée(s))."
-                        )
-                    break
-            if frame is None:
+            wb = excel.book
+            snames = [str(s) for s in excel.sheet_names]
+            merged_by_sheet = _extract_xlsx_merged_ranges_by_sheet(raw, snames)
+            candidates: list[ExcelSheetCandidate] = [
+                _inspect_excel_worksheet(wb[sname], sname, merged_by_sheet.get(sname))
+                for sname in snames
+            ]
+            non_empty = [c for c in candidates if c.kind != "empty"]
+            if not non_empty:
                 raise IngestionError("Le fichier Excel ne contient aucune feuille avec des données.")
+
+            requested = (sheet_name or "").strip()
+            chosen: ExcelSheetCandidate | None = None
+            if requested:
+                chosen = next((c for c in non_empty if c.name == requested), None)
+                if chosen is None:
+                    chosen = next(
+                        (c for c in non_empty if c.name.casefold() == requested.casefold()),
+                        None,
+                    )
+                if chosen is None:
+                    available_list = ", ".join(f"« {c.name} »" for c in non_empty)
+                    raise IngestionError(
+                        f"L'onglet « {requested} » est introuvable ou vide. Onglets disponibles : {available_list}."
+                    )
+            else:
+                # Auto-select the best raw tabular sheet instead of blindly taking sheet #1
+                chosen = max(non_empty, key=lambda c: c.score)
+                if len(non_empty) > 1:
+                    first_non_empty = non_empty[0]
+                    if chosen.name != first_non_empty.name and first_non_empty.kind in {"summary", "dictionary"}:
+                        kind_fr = (
+                            "feuille de synthèse"
+                            if first_non_empty.kind == "summary"
+                            else "dictionnaire de données"
+                        )
+                        warnings.append(
+                            f"Onglet « {chosen.name} » sélectionné automatiquement parmi {len(non_empty)} feuilles "
+                            f"(« {first_non_empty.name} » ignoré car détecté comme {kind_fr})."
+                        )
+                    elif chosen.name != first_non_empty.name:
+                        warnings.append(
+                            f"Onglet « {chosen.name} » sélectionné automatiquement (plus grande table de données sur {len(non_empty)} feuilles)."
+                        )
+
+            if chosen.kind == "summary":
+                warnings.append(
+                    f"Attention : l'onglet « {chosen.name} » ressemble à une feuille de synthèse "
+                    "(cellules fusionnées ou tableaux récapitulatifs). Sélectionnez un onglet de données brutes si disponible."
+                )
+            elif chosen.kind == "dictionary":
+                warnings.append(
+                    f"Attention : l'onglet « {chosen.name} » ressemble à un dictionnaire de données plutôt qu'à des transactions brutes."
+                )
+
+            if chosen.header_row > 0:
+                warnings.append(
+                    f"En-tête détecté automatiquement à la ligne {chosen.header_row + 1} ({chosen.header_row} ligne(s) d'en-tête ignorée(s))."
+                )
+            if chosen.disjoint_blocks >= 2 and chosen.block_nrows is not None:
+                warnings.append(
+                    f"Plusieurs blocs détectés sur « {chosen.name} » : seul le premier tableau cohérent ({chosen.block_nrows} lignes) a été retenu."
+                )
+
+            read_kwargs: dict[str, Any] = {
+                "sheet_name": chosen.name,
+                "header": chosen.header_row,
+            }
+            if chosen.block_nrows is not None:
+                read_kwargs["nrows"] = chosen.block_nrows
+            frame = pd.read_excel(excel, **read_kwargs)
+            if frame.dropna(how="all").empty or len(frame.columns) == 0:
+                raise IngestionError("Le fichier Excel ne contient aucune feuille avec des données.")
+
+            sheets_meta = [c.to_metadata() for c in non_empty]
         except IngestionError:
             raise
         except Exception as exc:
             raise IngestionError(
                 "Impossible de lire ce fichier Excel (.xlsx). Vérifiez qu'il n'est pas protégé par mot de passe ou corrompu."
             ) from exc
-        return _finalize_frame(
+
+        finalized = _finalize_frame(
             frame,
             filename=clean_name,
             source_type="xlsx",
-            sheet_name=chosen_sheet,
+            sheet_name=chosen.name,
+            sheets=sheets_meta,
             initial_warnings=warnings,
+        )
+        # Update chosen sheet metadata with exact finalized row & column counts
+        updated_sheets = tuple(
+            {
+                **meta,
+                "row_count": int(len(finalized.frame)),
+                "column_count": int(len(finalized.frame.columns)),
+            }
+            if meta["name"] == chosen.name
+            else meta
+            for meta in finalized.sheets
+        )
+        return IngestedDataset(
+            frame=finalized.frame,
+            filename=finalized.filename,
+            source_type=finalized.source_type,
+            source_url=finalized.source_url,
+            warnings=finalized.warnings,
+            sheet_name=finalized.sheet_name,
+            sheets=updated_sheets,
         )
 
     # CSV path

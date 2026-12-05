@@ -298,3 +298,129 @@ def test_studio_handles_missing_cells_gracefully_with_transparent_note():
     assert body["verification_status"] == "verified"
     assert any("1 ligne(s) incomplète(s)" in line for line in body["findings_fr"])
 
+
+def test_multisheet_excel_skips_merged_summary_dashboard_and_allows_sheet_switching():
+    import openpyxl
+
+    wb = openpyxl.Workbook()
+    # Sheet 1: Summary dashboard with merged KPI cards + 2 stacked summary tables + Total rows
+    ws_syn = wb.active
+    ws_syn.title = "Synthèse_Test"
+    ws_syn["A1"] = "Synthèse de Référence"
+    ws_syn.merge_cells("A1:H1")
+    ws_syn["A4"] = "Total Lignes"
+    ws_syn.merge_cells("A4:B4")
+    ws_syn["C4"] = "CA Net"
+    ws_syn.merge_cells("C4:D4")
+    ws_syn["A5"] = 30
+    ws_syn.merge_cells("A5:B5")
+    ws_syn["C5"] = 4500.0
+    ws_syn.merge_cells("C5:D5")
+    ws_syn.append([])
+    ws_syn.append([])
+    ws_syn.append(["Catégorie", "Nb Commandes", "CA Net"])
+    ws_syn.append(["Électronique", 15, 3000.0])
+    ws_syn.append(["Mobilier", 15, 1500.0])
+    ws_syn.append(["Total", 30, 4500.0])
+    ws_syn.append([])
+    ws_syn.append(["Statut", "Nb Lignes", "CA Net"])
+    ws_syn.append(["Livré", 25, 4000.0])
+    ws_syn.append(["Annulé", 5, 500.0])
+    ws_syn.append(["Total", 30, 4500.0])
+
+    # Sheet 2: Raw transactional dataset with duplicate ID_Commande and customer ratings
+    ws_data = wb.create_sheet("Données_Ventes")
+    ws_data.append(["ID_Commande", "Date_Commande", "Catégorie", "Quantité", "Montant_Net", "Note_Client"])
+    for idx in range(1, 31):
+        # Introduce 2 intentional duplicate ID_Commande keys
+        cmd_id = "CMD-0001" if idx in (1, 2) else "CMD-0010" if idx in (10, 11) else f"CMD-{idx:04d}"
+        cat = ["Électronique", "Mobilier", "Logiciels"][idx % 3]
+        ws_data.append([
+            cmd_id,
+            f"2026-09-{(idx % 28) + 1:02d}",
+            cat,
+            (idx % 5) + 1,
+            float(((idx % 5) + 1) * 100),
+            4 if idx % 4 != 0 else None,
+        ])
+
+    # Sheet 3: Data dictionary
+    ws_dict = wb.create_sheet("Dictionnaire_Données")
+    ws_dict.append(["Colonne", "Type Attendu", "Description"])
+    ws_dict.append(["ID_Commande", "Texte", "Identifiant commande"])
+    ws_dict.append(["Montant_Net", "Décimal", "Chiffre d'affaires net"])
+
+    buf = BytesIO()
+    wb.save(buf)
+
+    client = _make_client()
+    up = client.post(
+        "/v1/datasets/upload",
+        files={
+            "file": (
+                "test_multi_onglets.xlsx",
+                buf.getvalue(),
+                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            )
+        },
+    )
+    assert up.status_code == 201, up.text
+    payload = up.json()
+    assert payload["sheet_name"] == "Données_Ventes"
+    assert payload["profile"]["row_count"] == 30
+    assert len(payload["sheets"]) == 3
+    sheets_by_name = {s["name"]: s for s in payload["sheets"]}
+    assert sheets_by_name["Synthèse_Test"]["kind"] == "summary"
+    assert sheets_by_name["Synthèse_Test"]["merged_ranges_count"] >= 4
+    assert sheets_by_name["Données_Ventes"]["kind"] == "data"
+    assert sheets_by_name["Dictionnaire_Données"]["kind"] == "dictionary"
+    assert any("Données_Ventes" in w for w in payload["warnings"])
+
+    did = payload["dataset_id"]
+    ov = client.get(f"/v1/datasets/{did}/overview").json()
+    assert ov["quality"]["duplicate_rows"] == 2
+    assert ov["quality"]["duplicate_column"] == "ID_Commande"
+    kpis_by_col = {k["column"]: k for k in ov["kpis"]}
+    assert kpis_by_col["Montant_Net"]["primary_agg"] == "sum"
+    assert kpis_by_col["Note_Client"]["primary_agg"] == "mean"
+
+    # Studio Mann-Whitney auto-selects top 2 groups when 3 groups exist
+    mw = client.post(
+        f"/v1/datasets/{did}/studio/run",
+        json={
+            "tool": "mann_whitney_u_test",
+            "bindings": {"grouping_column": "Catégorie", "value_column": "Montant_Net"},
+            "parameters": {},
+        },
+    )
+    assert mw.status_code == 200, mw.text
+    assert mw.json()["verification_status"] == "verified"
+
+    # Studio Pearson rejects identical X and Y columns with clean 400 error (no 500 crash)
+    same_corr = client.post(
+        f"/v1/datasets/{did}/studio/run",
+        json={
+            "tool": "pearson_correlation",
+            "bindings": {"x_column": "Montant_Net", "y_column": "Montant_Net"},
+            "parameters": {},
+        },
+    )
+    assert same_corr.status_code == 400
+
+    # Switch explicitly to Synthèse_Test: extracts only first coherent table without Total row or colonne_1
+    switched = client.post(
+        f"/v1/datasets/{did}/sheet",
+        json={"sheet_name": "Synthèse_Test"},
+    )
+    assert switched.status_code == 200, switched.text
+    sw_body = switched.json()
+    assert sw_body["sheet_name"] == "Synthèse_Test"
+    assert sw_body["profile"]["row_count"] == 2
+    assert [c["name"] for c in sw_body["profile"]["columns"]] == [
+        "Catégorie",
+        "Nb Commandes",
+        "CA Net",
+    ]
+    assert any("feuille de synthèse" in w for w in sw_body["warnings"])
+
+

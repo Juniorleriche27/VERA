@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from math import isfinite
+import re
 from typing import Any, Mapping
 
 import numpy as np
@@ -32,18 +33,68 @@ _METRIC_PRIORITY = (
 _GROUP_PRIORITY = (
     "canal",
     "channel",
-    "produit",
-    "product",
     "categorie",
     "catégorie",
     "category",
+    "segment",
+    "pays",
+    "country",
     "region",
     "région",
-    "segment",
+    "statut",
+    "status",
     "boutique",
     "store",
+    "produit",
+    "product",
     "client",
 )
+_MEAN_KPI_HINTS = (
+    "pct",
+    "percent",
+    "pourcent",
+    "taux",
+    "rate",
+    "ratio",
+    "remise",
+    "discount",
+    "note",
+    "score",
+    "rating",
+    "avis",
+    "satisfaction",
+    "prix_unitaire",
+    "unit_price",
+    "moyen",
+    "moyenne",
+    "average",
+    "avg",
+    "age",
+    "âge",
+    "duree",
+    "durée",
+    "delai",
+    "délai",
+)
+_ID_COL_RE = re.compile(
+    r"(?:^id$|^id[_\s]|_id$|^code[_\s]|_code$|^ref[_\s]|_ref$|^num[_\s]|^numero[_\s]|^numéro[_\s])",
+    re.IGNORECASE,
+)
+
+
+def _is_mean_kpi_column(name: str) -> bool:
+    low = str(name).strip().casefold()
+    return any(hint in low for hint in _MEAN_KPI_HINTS)
+
+
+def _is_high_cardinality_id(col: Mapping[str, Any], row_count: int) -> bool:
+    unique_count = int(col.get("unique_count") or 0)
+    name = str(col.get("name") or "")
+    if unique_count > 100 and row_count > 0 and (unique_count / row_count) >= 0.5:
+        return True
+    if _ID_COL_RE.search(name) and unique_count > 100:
+        return True
+    return False
 
 
 def _safe_float(value: Any) -> float | None:
@@ -101,15 +152,42 @@ def _compute_quality(engine: DataAnalysisEngine, frame: pd.DataFrame, primary_me
     total_cells = int(len(frame) * len(frame.columns))
     missing_cells = int(frame.isna().sum().sum())
     completeness = round(((total_cells - missing_cells) / total_cells) * 100.0, 1) if total_cells else 100.0
-    duplicate_rows = int(frame.duplicated().sum())
+    exact_duplicate_rows = int(frame.duplicated().sum())
+
+    # Detect primary-key / unique identifier duplicates (e.g. duplicate ID_Commande keys)
+    key_duplicate_rows = 0
+    duplicate_column: str | None = None
+    if len(frame) >= 20:
+        for col in frame.columns:
+            col_name = str(col)
+            if not _ID_COL_RE.search(col_name):
+                continue
+            non_null = frame[col].dropna()
+            n_valid = len(non_null)
+            if n_valid < 20:
+                continue
+            n_unique = int(non_null.nunique())
+            unique_ratio = n_unique / n_valid
+            # A primary-key identifier is >= 90% unique across rows (unlike a foreign key such as Client_ID)
+            if 0.90 <= unique_ratio < 1.0:
+                dup_cnt = int(n_valid - n_unique)
+                if dup_cnt > key_duplicate_rows:
+                    key_duplicate_rows = dup_cnt
+                    duplicate_column = col_name
+
+    duplicate_rows = max(exact_duplicate_rows, key_duplicate_rows)
+    if exact_duplicate_rows >= key_duplicate_rows and exact_duplicate_rows > 0:
+        duplicate_column = None
 
     outlier_count = 0
+    outlier_rate = 0.0
     if primary_metric and primary_metric in frame.columns:
         try:
             vals = [float(x) for x in frame[primary_metric].dropna().tolist()]
             if len(vals) >= 4:
                 out = engine.analyze("outlier_diagnostic", values=vals).to_dict()["result"]
                 outlier_count = int(out.get("outlier_count") or 0)
+                outlier_rate = float(out.get("outlier_rate") or (outlier_count / len(vals)))
         except Exception:
             outlier_count = 0
 
@@ -124,7 +202,11 @@ def _compute_quality(engine: DataAnalysisEngine, frame: pd.DataFrame, primary_me
     if duplicate_rows > 0:
         score -= min(20, max(5, int((duplicate_rows / max(1, len(frame))) * 100)))
     if outlier_count > 0:
-        score -= min(15, outlier_count * 2)
+        # Scale penalty proportionally to outlier rate on large datasets
+        if len(frame) >= 500:
+            score -= min(12, max(2, int(round(outlier_rate * 100))))
+        else:
+            score -= min(15, outlier_count * 2)
     score = max(10, min(100, score))
 
     status_label = (
@@ -136,6 +218,7 @@ def _compute_quality(engine: DataAnalysisEngine, frame: pd.DataFrame, primary_me
         "completeness_percent": completeness,
         "missing_cells": missing_cells,
         "duplicate_rows": duplicate_rows,
+        "duplicate_column": duplicate_column,
         "outlier_count": outlier_count,
         "missing_columns": missing_columns,
     }
@@ -145,31 +228,46 @@ def _compute_kpis(
     frame: pd.DataFrame,
     columns: list[dict[str, Any]],
     time_column: str | None,
+    primary_metric: str | None = None,
 ) -> list[dict[str, Any]]:
-    measures = [c["name"] for c in columns if c.get("role") == "measure"]
+    raw_measures = [c["name"] for c in columns if c.get("role") == "measure"]
+    # Prioritize selected primary metric first, then additive totals, then customer rating/score, then unit-price/rate averages
+    additive = [m for m in raw_measures if m != primary_metric and not _is_mean_kpi_column(m)]
+    averagable = sorted(
+        [m for m in raw_measures if m != primary_metric and _is_mean_kpi_column(m)],
+        key=lambda m: (0 if any(k in m.casefold() for k in ("note", "score", "satisfaction", "avis", "panier")) else 1),
+    )
+    ordered_measures = (
+        ([primary_metric] if primary_metric and primary_metric in raw_measures else [])
+        + additive
+        + averagable
+    )
     kpis: list[dict[str, Any]] = []
 
     ordered_frame = frame
     if time_column and time_column in frame.columns:
         ordered_frame = frame.dropna(subset=[time_column]).sort_values(time_column)
 
-    for col in measures[:6]:
+    for col in ordered_measures[:6]:
         series = pd.to_numeric(frame[col], errors="coerce").dropna()
         if series.empty:
             continue
+        primary_agg = "mean" if _is_mean_kpi_column(col) else "sum"
         change_pct: float | None = None
         if time_column and time_column in ordered_frame.columns:
-            ts = ordered_frame.groupby(time_column, sort=True)[col].sum().dropna()
+            grouped_ts = ordered_frame.groupby(time_column, sort=True)[col]
+            ts = (grouped_ts.mean() if primary_agg == "mean" else grouped_ts.sum()).dropna()
             if len(ts) >= 4:
                 mid = len(ts) // 2
-                first_half = float(ts.iloc[:mid].sum())
-                second_half = float(ts.iloc[mid:].sum())
+                first_half = float(ts.iloc[:mid].mean() if primary_agg == "mean" else ts.iloc[:mid].sum())
+                second_half = float(ts.iloc[mid:].mean() if primary_agg == "mean" else ts.iloc[mid:].sum())
                 if first_half != 0:
                     change_pct = round(((second_half - first_half) / abs(first_half)) * 100.0, 1)
 
         kpis.append(
             {
                 "column": col,
+                "primary_agg": primary_agg,
                 "sum": round(float(series.sum()), 2),
                 "mean": round(float(series.mean()), 2),
                 "median": round(float(series.median()), 2),
@@ -242,11 +340,18 @@ def _compute_timeseries_and_forecast(
                 if rec.get("is_anomaly") or rec.get("anomaly"):
                     day = str(rec.get("timestamp") or "")[:10]
                     anomaly_dates.add(day)
+                    raw_z = (
+                        rec.get("modified_z_score")
+                        if rec.get("modified_z_score") is not None
+                        else rec.get("modified_zscore")
+                        if rec.get("modified_zscore") is not None
+                        else rec.get("score") or 0
+                    )
                     anomalies.append(
                         {
                             "date": day,
                             "value": round(float(rec.get("value", 0)), 2),
-                            "score": round(float(rec.get("modified_zscore") or rec.get("score") or 0), 2),
+                            "score": round(float(raw_z), 2),
                         }
                     )
         except Exception:
@@ -411,11 +516,16 @@ def build_dataset_overview(
     engine = DataAnalysisEngine()
     columns = list(profile.get("columns") or [])
 
+    row_count = int(profile.get("row_count") or len(frame))
+    all_dim_cols = [c for c in columns if c.get("role") == "dimension"]
+    clean_dim_cols = [c for c in all_dim_cols if not _is_high_cardinality_id(c, row_count)]
+    effective_dim_cols = clean_dim_cols if clean_dim_cols else all_dim_cols
+
     selected_metric = metric_column if metric_column in frame.columns else _pick_column(columns, "measure", _METRIC_PRIORITY)
     selected_time = time_column if time_column in frame.columns else _pick_column(columns, "time", ("date", "time", "jour"))
-    selected_group = group_column if group_column in frame.columns else _pick_column(columns, "dimension", _GROUP_PRIORITY)
+    selected_group = group_column if group_column in frame.columns else _pick_column(effective_dim_cols, "dimension", _GROUP_PRIORITY)
 
-    kpis = _compute_kpis(frame, columns, selected_time)
+    kpis = _compute_kpis(frame, columns, selected_time, primary_metric=selected_metric)
     quality = _compute_quality(engine, frame, selected_metric)
     timeseries = (
         _compute_timeseries_and_forecast(
@@ -454,9 +564,22 @@ def build_dataset_overview(
             f"Segment n°1 ({selected_group}) : « {top['group']} » représente {top['share_percent']} % du total."
         )
     if quality["duplicate_rows"] > 0 or quality["missing_cells"] > 0:
-        highlights_fr.append(
-            f"Santé du fichier : {quality['score']}/100 ({quality['duplicate_rows']} doublon(s), {quality['missing_cells']} valeur(s) manquante(s))."
+        dup_label = (
+            f"{quality['duplicate_rows']} doublon(s) sur « {quality['duplicate_column']} »"
+            if quality.get("duplicate_column")
+            else f"{quality['duplicate_rows']} doublon(s)"
         )
+        highlights_fr.append(
+            f"Santé du fichier : {quality['score']}/100 ({dup_label}, {quality['missing_cells']} valeur(s) manquante(s))."
+        )
+
+    dimension_values: dict[str, list[str]] = {}
+    for col_meta in effective_dim_cols:
+        cname = str(col_meta["name"])
+        u_cnt = int(col_meta.get("unique_count") or 0)
+        if cname in frame.columns and 2 <= u_cnt <= 25:
+            vc = frame[cname].dropna().astype(str).value_counts()
+            dimension_values[cname] = [str(k) for k in vc.index[:25]]
 
     return {
         "selected": {
@@ -467,8 +590,9 @@ def build_dataset_overview(
         "available_columns": {
             "measures": [c["name"] for c in columns if c.get("role") == "measure"],
             "times": [c["name"] for c in columns if c.get("role") == "time"],
-            "dimensions": [c["name"] for c in columns if c.get("role") == "dimension"],
+            "dimensions": [c["name"] for c in effective_dim_cols],
         },
+        "dimension_values": dimension_values,
         "kpis": kpis,
         "quality": quality,
         "timeseries": timeseries,

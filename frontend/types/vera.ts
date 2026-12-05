@@ -15,12 +15,23 @@ export interface DatasetProfile {
   columns: ColumnProfile[];
 }
 
+export interface ExcelSheetMeta {
+  name: string;
+  kind: "data" | "summary" | "dictionary" | string;
+  row_count: number;
+  column_count: number;
+  merged_ranges_count?: number;
+  disjoint_blocks?: number;
+}
+
 export interface DatasetUploadResponse {
   dataset_id: string;
   filename: string;
   source_type?: string;
   source_url?: string | null;
   is_demo?: boolean;
+  sheet_name?: string | null;
+  sheets?: ExcelSheetMeta[];
   profile: DatasetProfile;
   warnings?: string[];
   updated_at?: string;
@@ -32,6 +43,8 @@ export interface DatasetListItem {
   source_type: string;
   source_url?: string | null;
   is_demo: boolean;
+  sheet_name?: string | null;
+  sheets?: ExcelSheetMeta[];
   row_count: number;
   column_count: number;
   warnings: string[];
@@ -65,6 +78,7 @@ export interface AuthIdentity {
 
 export interface KpiCardData {
   column: string;
+  primary_agg?: "sum" | "mean";
   sum: number;
   mean: number;
   median: number;
@@ -80,6 +94,7 @@ export interface QualityOverview {
   completeness_percent: number;
   missing_cells: number;
   duplicate_rows: number;
+  duplicate_column?: string | null;
   outlier_count: number;
   missing_columns: { column: string; missing_count: number }[];
 }
@@ -153,6 +168,13 @@ export interface DatasetOverviewResponse {
     measures: string[];
     times: string[];
     dimensions: string[];
+  };
+  dimension_values?: Record<string, string[]>;
+  dataset_meta?: {
+    source_type?: string;
+    sheet_name?: string | null;
+    sheets?: ExcelSheetMeta[];
+    warnings?: string[];
   };
   kpis: KpiCardData[];
   quality: QualityOverview;

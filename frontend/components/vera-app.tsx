@@ -35,6 +35,7 @@ export function VeraApp() {
   const [importBusy, setImportBusy] = useState(false);
   const [importError, setImportError] = useState<string | null>(null);
   const [refreshing, setRefreshing] = useState(false);
+  const [switchingSheet, setSwitchingSheet] = useState(false);
 
   const [tab, setTab] = useState<WorkspaceTab>("overview");
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
@@ -196,12 +197,16 @@ export function VeraApp() {
         source_type: item.source_type,
         source_url: item.source_url,
         is_demo: item.is_demo,
+        sheet_name: item.sheet_name ?? ov.dataset_meta?.sheet_name ?? null,
+        sheets: item.sheets?.length ? item.sheets : ov.dataset_meta?.sheets,
         profile: {
           row_count: item.row_count,
           column_count: item.column_count,
           columns: cols,
         },
-        warnings: item.warnings,
+        warnings: item.warnings?.length
+          ? item.warnings
+          : ov.dataset_meta?.warnings,
       });
       setOverview(ov);
       setTurns([]);
@@ -237,6 +242,23 @@ export function VeraApp() {
       setImportError(readableError(err));
     } finally {
       setRefreshing(false);
+    }
+  }
+
+  async function handleSwitchExcelSheet(nextSheet: string) {
+    if (!dataset || switchingSheet) return;
+    setSwitchingSheet(true);
+    setImportError(null);
+    try {
+      const updated = await veraApi.switchExcelSheet(
+        dataset.dataset_id,
+        nextSheet
+      );
+      await openDataset(updated);
+    } catch (err) {
+      setImportError(readableError(err));
+    } finally {
+      setSwitchingSheet(false);
     }
   }
 
@@ -399,6 +421,7 @@ export function VeraApp() {
             {tab === "studio" && (
               <StudioTab
                 profile={dataset.profile}
+                dimensionValues={overview.dimension_values}
                 catalog={studioCatalog}
                 busy={studioBusy}
                 error={studioError}
@@ -417,6 +440,11 @@ export function VeraApp() {
                   <OverviewTab
                     overview={overview}
                     loading={overviewLoading}
+                    sheets={dataset.sheets}
+                    activeSheet={dataset.sheet_name}
+                    warnings={dataset.warnings}
+                    switchingSheet={switchingSheet}
+                    onSwitchSheet={(s) => void handleSwitchExcelSheet(s)}
                     onSelectColumns={(next) =>
                       void fetchOverview(dataset.dataset_id, next)
                     }

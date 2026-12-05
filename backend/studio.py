@@ -600,12 +600,52 @@ def run_studio_tool(
             y_col = clean_bindings.get("y_column")
             if not x_col or not y_col or x_col not in frame.columns or y_col not in frame.columns:
                 raise StudioExecutionError("Sélectionnez deux colonnes numériques X et Y.")
-            pair = frame[[x_col, y_col]].dropna()
-            dropped_rows = int(len(frame) - len(pair))
+            if x_col == y_col:
+                raise StudioExecutionError(
+                    "Veuillez sélectionner deux colonnes différentes pour Variable X et Variable Y."
+                )
+            x_num = pd.to_numeric(frame[x_col], errors="coerce")
+            y_num = pd.to_numeric(frame[y_col], errors="coerce")
+            valid_mask = x_num.notna() & y_num.notna()
+            dropped_rows = int(len(frame) - int(valid_mask.sum()))
             bound_kwargs = {
-                "x": [float(v) for v in pd.to_numeric(pair[x_col], errors="coerce").tolist()],
-                "y": [float(v) for v in pd.to_numeric(pair[y_col], errors="coerce").tolist()],
+                "x": [float(v) for v in x_num[valid_mask].tolist()],
+                "y": [float(v) for v in y_num[valid_mask].tolist()],
             }
+        elif tool == "mann_whitney_u_test":
+            g_col = clean_bindings.get("grouping_column")
+            v_col = clean_bindings.get("value_column")
+            if not g_col or not v_col or g_col not in working_frame.columns or v_col not in working_frame.columns:
+                raise StudioExecutionError("Sélectionnez une colonne de groupe et un indicateur numérique.")
+            mw_bindings = dict(clean_bindings)
+            if not mw_bindings.get("group_a") or not mw_bindings.get("group_b"):
+                top_groups = (
+                    working_frame[g_col]
+                    .dropna()
+                    .astype(str)
+                    .str.strip()
+                    .loc[lambda s: s != ""]
+                    .value_counts()
+                    .index.tolist()
+                )
+                if len(top_groups) < 2:
+                    raise StudioExecutionError("La colonne choisie doit contenir au moins deux groupes distincts.")
+                if len(top_groups) > 2:
+                    mw_bindings["group_a"] = mw_bindings.get("group_a") or top_groups[0]
+                    mw_bindings["group_b"] = (
+                        mw_bindings.get("group_b")
+                        or next((g for g in top_groups if g != mw_bindings["group_a"]), top_groups[1])
+                    )
+            mw_trace = ToolCallTrace.planned(
+                call_id=call_id,
+                tool=tool,
+                objective=trace.objective,
+                reason=trace.reason,
+                parameters=params,
+                bindings=mw_bindings,
+            )
+            bound = binder.bind(mw_trace, working_frame)
+            bound_kwargs = dict(bound.bindings)
         elif tool in {"ordinary_least_squares", "ordinary_least_squares_inference"}:
             target = clean_bindings.get("target_column")
             features = clean_bindings.get("feature_columns")

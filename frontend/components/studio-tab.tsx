@@ -22,6 +22,7 @@ import type {
 
 interface StudioTabProps {
   profile: DatasetProfile;
+  dimensionValues?: Record<string, string[]>;
   catalog: StudioCatalogResponse | null;
   busy: boolean;
   error: string | null;
@@ -36,6 +37,7 @@ interface StudioTabProps {
 
 export function StudioTab({
   profile,
+  dimensionValues,
   catalog,
   busy,
   error,
@@ -64,10 +66,18 @@ export function StudioTab({
     () => profile.columns.filter((c) => c.role === "time").map((c) => c.name),
     [profile]
   );
-  const dimensions = useMemo(
-    () => profile.columns.filter((c) => c.role === "dimension").map((c) => c.name),
-    [profile]
-  );
+  const dimensions = useMemo(() => {
+    const dimensionsClean = profile.columns
+      .filter(
+        (c) =>
+          c.role === "dimension" &&
+          !(c.unique_count > 100 && c.unique_count >= profile.row_count * 0.5)
+      )
+      .map((c) => c.name);
+    return dimensionsClean.length > 0
+      ? dimensionsClean
+      : profile.columns.filter((c) => c.role === "dimension").map((c) => c.name);
+  }, [profile]);
 
   // Group methods cleanly by family (no giant 2-row pill bar!)
   const groupedFeatured = useMemo(() => {
@@ -127,12 +137,17 @@ export function StudioTab({
         } else {
           nextBindings[inp.key] = "";
         }
+      } else if (inp.role === "text" && (inp.key === "group_a" || inp.key === "group_b")) {
+        const gCol = String(nextBindings.grouping_column || dimensions[0] || "");
+        const opts = dimensionValues?.[gCol] || [];
+        nextBindings[inp.key] =
+          inp.key === "group_a" ? opts[0] || "" : opts[1] || "";
       } else {
         nextBindings[inp.key] = "";
       }
     }
     return nextBindings;
-  }, [selectedTool, measures, times, dimensions, profile.columns]);
+  }, [selectedTool, measures, times, dimensions, profile.columns, dimensionValues]);
 
   const defaultParams = useMemo(() => {
     if (!selectedTool) return {} as Record<string, number>;
@@ -438,7 +453,25 @@ export function StudioTab({
                             </option>
                           ))}
                         </select>
-                      ) : (
+                        ) : (inp.key === "group_a" || inp.key === "group_b") &&
+                          (dimensionValues?.[String(bindings.grouping_column || "")]?.length || 0) >= 2 ? (
+                          <select
+                            id={`studio-${inp.key}`}
+                            value={String(bindings[inp.key] || "")}
+                            onChange={(e) =>
+                              updateBinding(inp.key, e.target.value)
+                            }
+                            className="mt-1 min-h-[44px] w-full rounded-xl border border-slate-200 bg-slate-50/50 px-3 text-xs font-medium text-slate-900 focus:border-[#1D4ED8] focus:bg-white"
+                          >
+                            {(dimensionValues?.[String(bindings.grouping_column || "")] || []).map(
+                              (opt) => (
+                                <option key={opt} value={opt}>
+                                  {opt}
+                                </option>
+                              )
+                            )}
+                          </select>
+                        ) : (
                         <input
                           id={`studio-${inp.key}`}
                           type="text"
@@ -449,7 +482,7 @@ export function StudioTab({
                           placeholder={
                             inp.role === "date_text" ? "AAAA-MM-JJ" : ""
                           }
-                          className="mt-1 min-h-[40px] w-full rounded-xl border border-slate-200 bg-slate-50/50 px-3 text-xs font-medium text-slate-900 focus:border-[#1D4ED8] focus:bg-white"
+                          className="mt-1 min-h-[44px] w-full rounded-xl border border-slate-200 bg-slate-50/50 px-3 text-xs font-medium text-slate-900 focus:border-[#1D4ED8] focus:bg-white"
                         />
                       )}
                     </div>

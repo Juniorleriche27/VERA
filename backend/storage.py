@@ -26,6 +26,7 @@ class VeraStore:
         self.data_dir = Path(data_dir)
         self._lock = Lock()
         self._memory_frames: dict[str, pd.DataFrame] = {}
+        self._memory_raw_files: dict[str, bytes] = {}
 
         if not self._in_memory:
             Path(self.db_path).parent.mkdir(parents=True, exist_ok=True)
@@ -48,6 +49,8 @@ class VeraStore:
                     is_demo INTEGER NOT NULL DEFAULT 0,
                     profile_json TEXT NOT NULL,
                     warnings_json TEXT NOT NULL DEFAULT '[]',
+                    sheet_name TEXT,
+                    sheets_json TEXT NOT NULL DEFAULT '[]',
                     row_count INTEGER NOT NULL,
                     column_count INTEGER NOT NULL,
                     data_path TEXT,
@@ -71,6 +74,16 @@ class VeraStore:
                 CREATE INDEX IF NOT EXISTS idx_analyses_dataset ON analyses(dataset_id, created_at DESC);
                 """
             )
+            existing_cols = {
+                row["name"]
+                for row in self._conn.execute("PRAGMA table_info(datasets)").fetchall()
+            }
+            if "sheet_name" not in existing_cols:
+                self._conn.execute("ALTER TABLE datasets ADD COLUMN sheet_name TEXT")
+            if "sheets_json" not in existing_cols:
+                self._conn.execute(
+                    "ALTER TABLE datasets ADD COLUMN sheets_json TEXT NOT NULL DEFAULT '[]'"
+                )
             self._conn.commit()
 
     def save_dataset(
@@ -85,30 +98,42 @@ class VeraStore:
         source_url: str | None = None,
         is_demo: bool = False,
         warnings: list[str] | tuple[str, ...] = (),
+        sheet_name: str | None = None,
+        sheets: list[dict[str, Any]] | tuple[dict[str, Any], ...] = (),
+        raw_bytes: bytes | None = None,
     ) -> dict[str, Any]:
         now = _utc_now()
         data_path: str | None = None
         if self._in_memory:
             self._memory_frames[dataset_id] = frame.copy(deep=True)
+            if raw_bytes is not None:
+                self._memory_raw_files[dataset_id] = raw_bytes
         else:
             csv_path = self.data_dir / f"{dataset_id}.csv"
             frame.to_csv(csv_path, index=False)
             data_path = str(csv_path)
+            if raw_bytes is not None and source_type == "xlsx":
+                xlsx_path = self.data_dir / f"{dataset_id}.xlsx"
+                xlsx_path.write_bytes(raw_bytes)
 
+        sheets_list = list(sheets)
         with self._lock:
             self._conn.execute(
                 """
                 INSERT INTO datasets (
                     dataset_id, owner_id, filename, source_type, source_url, is_demo,
-                    profile_json, warnings_json, row_count, column_count, data_path,
+                    profile_json, warnings_json, sheet_name, sheets_json,
+                    row_count, column_count, data_path,
                     created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(dataset_id) DO UPDATE SET
                     filename=excluded.filename,
                     source_type=excluded.source_type,
                     source_url=excluded.source_url,
                     profile_json=excluded.profile_json,
                     warnings_json=excluded.warnings_json,
+                    sheet_name=excluded.sheet_name,
+                    sheets_json=excluded.sheets_json,
                     row_count=excluded.row_count,
                     column_count=excluded.column_count,
                     data_path=excluded.data_path,
@@ -123,6 +148,8 @@ class VeraStore:
                     1 if is_demo else 0,
                     json.dumps(profile, ensure_ascii=False),
                     json.dumps(list(warnings), ensure_ascii=False),
+                    sheet_name,
+                    json.dumps(sheets_list, ensure_ascii=False),
                     int(profile.get("row_count", len(frame))),
                     int(profile.get("column_count", len(frame.columns))),
                     data_path,
@@ -141,10 +168,21 @@ class VeraStore:
             "is_demo": is_demo,
             "profile": profile,
             "warnings": list(warnings),
+            "sheet_name": sheet_name,
+            "sheets": sheets_list,
             "frame": frame,
             "created_at": now,
             "updated_at": now,
         }
+
+    def get_raw_bytes(self, dataset_id: str) -> bytes | None:
+        if dataset_id in self._memory_raw_files:
+            return self._memory_raw_files[dataset_id]
+        if not self._in_memory:
+            xlsx_path = self.data_dir / f"{dataset_id}.xlsx"
+            if xlsx_path.exists():
+                return xlsx_path.read_bytes()
+        return None
 
     def get_dataset(self, dataset_id: str) -> dict[str, Any] | None:
         with self._lock:
@@ -179,6 +217,8 @@ class VeraStore:
             "is_demo": bool(row["is_demo"]),
             "profile": json.loads(row["profile_json"]),
             "warnings": json.loads(row["warnings_json"] or "[]"),
+            "sheet_name": row["sheet_name"],
+            "sheets": json.loads(row["sheets_json"] or "[]"),
             "frame": frame,
             "created_at": row["created_at"],
             "updated_at": row["updated_at"],
@@ -189,7 +229,8 @@ class VeraStore:
             rows = self._conn.execute(
                 """
                 SELECT dataset_id, owner_id, filename, source_type, source_url, is_demo,
-                       row_count, column_count, warnings_json, created_at, updated_at
+                       row_count, column_count, warnings_json, sheet_name, sheets_json,
+                       created_at, updated_at
                 FROM datasets
                 WHERE owner_id = ?
                 ORDER BY updated_at DESC
@@ -208,6 +249,8 @@ class VeraStore:
                 "row_count": row["row_count"],
                 "column_count": row["column_count"],
                 "warnings": json.loads(row["warnings_json"] or "[]"),
+                "sheet_name": row["sheet_name"],
+                "sheets": json.loads(row["sheets_json"] or "[]"),
                 "created_at": row["created_at"],
                 "updated_at": row["updated_at"],
             }
@@ -225,9 +268,11 @@ class VeraStore:
             self._conn.execute("DELETE FROM analyses WHERE dataset_id = ?", (dataset_id,))
             self._conn.commit()
         self._memory_frames.pop(dataset_id, None)
+        self._memory_raw_files.pop(dataset_id, None)
         if row["data_path"]:
             try:
                 Path(row["data_path"]).unlink(missing_ok=True)
+                (Path(row["data_path"]).parent / f"{dataset_id}.xlsx").unlink(missing_ok=True)
             except OSError:
                 pass
         return True

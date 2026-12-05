@@ -4,7 +4,7 @@ from pathlib import Path
 from typing import Any, Callable
 from uuid import uuid4
 
-from fastapi import FastAPI, File, HTTPException, Query, Request, UploadFile, status
+from fastapi import FastAPI, File, Form, HTTPException, Query, Request, UploadFile, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 import pandas as pd
@@ -58,6 +58,10 @@ class AnalysisRequest(BaseModel):
 class GoogleSheetImportRequest(BaseModel):
     url: str = Field(min_length=10)
     name: str | None = None
+
+
+class SwitchExcelSheetRequest(BaseModel):
+    sheet_name: str = Field(min_length=1)
 
 
 class StudioRunRequest(BaseModel):
@@ -185,6 +189,9 @@ def create_app(
         source_url: str | None = None,
         is_demo: bool = False,
         warnings: tuple[str, ...] | list[str] = (),
+        sheet_name: str | None = None,
+        sheets: tuple[dict[str, Any], ...] | list[dict[str, Any]] = (),
+        raw_bytes: bytes | None = None,
         dataset_id: str | None = None,
     ) -> dict[str, Any]:
         did = dataset_id or uuid4().hex
@@ -199,6 +206,9 @@ def create_app(
             frame=frame,
             profile=profile,
             warnings=warnings,
+            sheet_name=sheet_name,
+            sheets=sheets,
+            raw_bytes=raw_bytes,
         )
         app.state.datasets[did] = record
         return record
@@ -270,7 +280,12 @@ def create_app(
         }
 
     @app.post("/datasets", status_code=status.HTTP_201_CREATED)
-    async def upload_dataset(request: Request, file: UploadFile = File(...)) -> dict[str, Any]:
+    async def upload_dataset(
+        request: Request,
+        file: UploadFile = File(...),
+        sheet_name: str | None = Form(default=None),
+        sheet: str | None = Query(default=None),
+    ) -> dict[str, Any]:
         ident = identity_verifier.resolve(request, require_auth=True)
         filename = file.filename or "dataset.csv"
         lower = filename.lower()
@@ -295,8 +310,9 @@ def create_app(
                 detail="Uploaded dataset is empty.",
             )
 
+        chosen_sheet_arg = (sheet_name or sheet or "").strip() or None
         try:
-            ingested = parse_tabular_upload(filename, raw)
+            ingested = parse_tabular_upload(filename, raw, sheet_name=chosen_sheet_arg)
         except UnsupportedFormatError as exc:
             raise HTTPException(status_code=status.HTTP_415_UNSUPPORTED_MEDIA_TYPE, detail=str(exc)) from exc
         except IngestionError as exc:
@@ -308,11 +324,123 @@ def create_app(
             frame=ingested.frame,
             source_type=ingested.source_type,
             warnings=ingested.warnings,
+            sheet_name=ingested.sheet_name,
+            sheets=ingested.sheets,
+            raw_bytes=raw if ingested.source_type == "xlsx" else None,
         )
         return {
             "dataset_id": record["dataset_id"],
             "filename": record["filename"],
             "profile": record["profile"],
+        }
+
+    @app.post("/v1/datasets/upload", status_code=status.HTTP_201_CREATED)
+    async def v1_upload_dataset(
+        request: Request,
+        file: UploadFile = File(...),
+        sheet_name: str | None = Form(default=None),
+        sheet: str | None = Query(default=None),
+    ) -> dict[str, Any]:
+        ident = identity_verifier.resolve(request, require_auth=True)
+        filename = file.filename or "dataset.csv"
+        lower = filename.lower()
+        if not (lower.endswith(".csv") or lower.endswith(".xlsx")):
+            raise HTTPException(
+                status_code=status.HTTP_415_UNSUPPORTED_MEDIA_TYPE,
+                detail="Format non pris en charge. Importez un fichier CSV (.csv) ou Excel (.xlsx).",
+            )
+
+        raw = await file.read(config.max_upload_bytes + 1)
+        if len(raw) > config.max_upload_bytes:
+            raise HTTPException(
+                status_code=413,
+                detail=(
+                    "Uploaded dataset exceeds the configured maximum size of "
+                    f"{config.max_upload_bytes} bytes."
+                ),
+            )
+        if not raw:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Uploaded dataset is empty.",
+            )
+
+        chosen_sheet_arg = (sheet_name or sheet or "").strip() or None
+        try:
+            ingested = parse_tabular_upload(filename, raw, sheet_name=chosen_sheet_arg)
+        except UnsupportedFormatError as exc:
+            raise HTTPException(status_code=status.HTTP_415_UNSUPPORTED_MEDIA_TYPE, detail=str(exc)) from exc
+        except IngestionError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+        record = _store_ingested(
+            owner_id=ident.user_id,
+            filename=ingested.filename,
+            frame=ingested.frame,
+            source_type=ingested.source_type,
+            warnings=ingested.warnings,
+            sheet_name=ingested.sheet_name,
+            sheets=ingested.sheets,
+            raw_bytes=raw if ingested.source_type == "xlsx" else None,
+        )
+        return {
+            "dataset_id": record["dataset_id"],
+            "filename": record["filename"],
+            "source_type": record["source_type"],
+            "sheet_name": record["sheet_name"],
+            "sheets": record["sheets"],
+            "warnings": record["warnings"],
+            "profile": record["profile"],
+        }
+
+    @app.post("/v1/datasets/{dataset_id}/sheet")
+    def switch_excel_sheet(
+        dataset_id: str,
+        payload: SwitchExcelSheetRequest,
+        request: Request,
+    ) -> dict[str, Any]:
+        ident = identity_verifier.resolve(request, require_auth=True)
+        existing = _get_dataset_record(dataset_id, owner_id=ident.user_id)
+        if existing.get("source_type") != "xlsx":
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Seuls les fichiers Excel (.xlsx) possèdent plusieurs onglets.",
+            )
+        raw_bytes = store.get_raw_bytes(dataset_id)
+        if not raw_bytes:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Le classeur Excel original n'est plus en cache. Réimportez le fichier pour changer d'onglet.",
+            )
+        try:
+            ingested = parse_tabular_upload(
+                existing["filename"],
+                raw_bytes,
+                sheet_name=payload.sheet_name,
+            )
+        except IngestionError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+        record = _store_ingested(
+            dataset_id=dataset_id,
+            owner_id=existing["owner_id"],
+            filename=existing["filename"],
+            frame=ingested.frame,
+            source_type="xlsx",
+            warnings=ingested.warnings,
+            sheet_name=ingested.sheet_name,
+            sheets=ingested.sheets,
+            raw_bytes=raw_bytes,
+        )
+        return {
+            "dataset_id": record["dataset_id"],
+            "filename": record["filename"],
+            "source_type": record["source_type"],
+            "sheet_name": record["sheet_name"],
+            "sheets": record["sheets"],
+            "warnings": record["warnings"],
+            "profile": record["profile"],
+            "updated_at": record["updated_at"],
         }
 
     @app.post("/v1/datasets/google-sheets", status_code=status.HTTP_201_CREATED)
@@ -405,13 +533,20 @@ def create_app(
     ) -> dict[str, Any]:
         ident = identity_verifier.resolve(request, require_auth=False)
         record = _get_dataset_record(dataset_id, owner_id=ident.user_id)
-        return build_dataset_overview(
+        ov = build_dataset_overview(
             record["frame"],
             record["profile"],
             metric_column=metric_column,
             time_column=time_column,
             group_column=group_column,
         )
+        ov["dataset_meta"] = {
+            "source_type": record.get("source_type"),
+            "sheet_name": record.get("sheet_name"),
+            "sheets": record.get("sheets") or [],
+            "warnings": record.get("warnings") or [],
+        }
+        return ov
 
     @app.get("/v1/studio/catalog")
     def studio_catalog() -> dict[str, Any]:
