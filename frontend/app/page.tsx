@@ -1,5 +1,5 @@
-import { AppShell } from "@/components/app-shell";
+import { VeraApp } from "@/components/vera-app";
 
 export default function Home() {
-  return <AppShell />;
+  return <VeraApp />;
 }

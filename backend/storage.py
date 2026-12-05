@@ -1,0 +1,324 @@
+"""Lightweight SQLite persistence for VERA V1 datasets and analysis history."""
+from __future__ import annotations
+
+from datetime import datetime, timezone
+import json
+from pathlib import Path
+import sqlite3
+from threading import Lock
+from typing import Any
+
+import pandas as pd
+
+from backend.data_preparation import prepare_dataset
+
+
+def _utc_now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+class VeraStore:
+    """Thread-safe SQLite store for dataset metadata/files and verified analyses."""
+
+    def __init__(self, db_path: str | Path = "storage/vera.db", data_dir: str | Path = "storage/datasets") -> None:
+        self._in_memory = str(db_path) == ":memory:"
+        self.db_path = ":memory:" if self._in_memory else str(Path(db_path))
+        self.data_dir = Path(data_dir)
+        self._lock = Lock()
+        self._memory_frames: dict[str, pd.DataFrame] = {}
+
+        if not self._in_memory:
+            Path(self.db_path).parent.mkdir(parents=True, exist_ok=True)
+            self.data_dir.mkdir(parents=True, exist_ok=True)
+
+        self._conn = sqlite3.connect(self.db_path, check_same_thread=False)
+        self._conn.row_factory = sqlite3.Row
+        self._init_schema()
+
+    def _init_schema(self) -> None:
+        with self._lock:
+            self._conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS datasets (
+                    dataset_id TEXT PRIMARY KEY,
+                    owner_id TEXT NOT NULL,
+                    filename TEXT NOT NULL,
+                    source_type TEXT NOT NULL,
+                    source_url TEXT,
+                    is_demo INTEGER NOT NULL DEFAULT 0,
+                    profile_json TEXT NOT NULL,
+                    warnings_json TEXT NOT NULL DEFAULT '[]',
+                    row_count INTEGER NOT NULL,
+                    column_count INTEGER NOT NULL,
+                    data_path TEXT,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_datasets_owner ON datasets(owner_id, updated_at DESC);
+
+                CREATE TABLE IF NOT EXISTS analyses (
+                    analysis_id TEXT PRIMARY KEY,
+                    dataset_id TEXT NOT NULL,
+                    owner_id TEXT NOT NULL,
+                    question TEXT NOT NULL,
+                    mode TEXT NOT NULL DEFAULT 'ai',
+                    succeeded INTEGER NOT NULL DEFAULT 0,
+                    final_status TEXT,
+                    payload_json TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_analyses_owner ON analyses(owner_id, created_at DESC);
+                CREATE INDEX IF NOT EXISTS idx_analyses_dataset ON analyses(dataset_id, created_at DESC);
+                """
+            )
+            self._conn.commit()
+
+    def save_dataset(
+        self,
+        *,
+        dataset_id: str,
+        owner_id: str,
+        filename: str,
+        source_type: str,
+        frame: pd.DataFrame,
+        profile: dict[str, Any],
+        source_url: str | None = None,
+        is_demo: bool = False,
+        warnings: list[str] | tuple[str, ...] = (),
+    ) -> dict[str, Any]:
+        now = _utc_now()
+        data_path: str | None = None
+        if self._in_memory:
+            self._memory_frames[dataset_id] = frame.copy(deep=True)
+        else:
+            csv_path = self.data_dir / f"{dataset_id}.csv"
+            frame.to_csv(csv_path, index=False)
+            data_path = str(csv_path)
+
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO datasets (
+                    dataset_id, owner_id, filename, source_type, source_url, is_demo,
+                    profile_json, warnings_json, row_count, column_count, data_path,
+                    created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(dataset_id) DO UPDATE SET
+                    filename=excluded.filename,
+                    source_type=excluded.source_type,
+                    source_url=excluded.source_url,
+                    profile_json=excluded.profile_json,
+                    warnings_json=excluded.warnings_json,
+                    row_count=excluded.row_count,
+                    column_count=excluded.column_count,
+                    data_path=excluded.data_path,
+                    updated_at=excluded.updated_at
+                """,
+                (
+                    dataset_id,
+                    owner_id,
+                    filename,
+                    source_type,
+                    source_url,
+                    1 if is_demo else 0,
+                    json.dumps(profile, ensure_ascii=False),
+                    json.dumps(list(warnings), ensure_ascii=False),
+                    int(profile.get("row_count", len(frame))),
+                    int(profile.get("column_count", len(frame.columns))),
+                    data_path,
+                    now,
+                    now,
+                ),
+            )
+            self._conn.commit()
+
+        return {
+            "dataset_id": dataset_id,
+            "owner_id": owner_id,
+            "filename": filename,
+            "source_type": source_type,
+            "source_url": source_url,
+            "is_demo": is_demo,
+            "profile": profile,
+            "warnings": list(warnings),
+            "frame": frame,
+            "created_at": now,
+            "updated_at": now,
+        }
+
+    def get_dataset(self, dataset_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM datasets WHERE dataset_id = ?", (dataset_id,)
+            ).fetchone()
+        if row is None:
+            return None
+
+        frame: pd.DataFrame | None = self._memory_frames.get(dataset_id)
+        if frame is None and row["data_path"]:
+            path = Path(row["data_path"])
+            if path.exists():
+                loaded = pd.read_csv(path)
+                profile = json.loads(row["profile_json"])
+                for col in profile.get("columns", ()):
+                    if col.get("role") == "time" and col.get("name") in loaded.columns:
+                        loaded[col["name"]] = pd.to_datetime(loaded[col["name"]], errors="coerce")
+                try:
+                    frame = prepare_dataset(loaded).frame
+                except Exception:
+                    frame = loaded
+        if frame is None:
+            return None
+
+        return {
+            "dataset_id": row["dataset_id"],
+            "owner_id": row["owner_id"],
+            "filename": row["filename"],
+            "source_type": row["source_type"],
+            "source_url": row["source_url"],
+            "is_demo": bool(row["is_demo"]),
+            "profile": json.loads(row["profile_json"]),
+            "warnings": json.loads(row["warnings_json"] or "[]"),
+            "frame": frame,
+            "created_at": row["created_at"],
+            "updated_at": row["updated_at"],
+        }
+
+    def list_datasets(self, owner_id: str, *, limit: int = 30) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT dataset_id, owner_id, filename, source_type, source_url, is_demo,
+                       row_count, column_count, warnings_json, created_at, updated_at
+                FROM datasets
+                WHERE owner_id = ?
+                ORDER BY updated_at DESC
+                LIMIT ?
+                """,
+                (owner_id, limit),
+            ).fetchall()
+        return [
+            {
+                "dataset_id": row["dataset_id"],
+                "owner_id": row["owner_id"],
+                "filename": row["filename"],
+                "source_type": row["source_type"],
+                "source_url": row["source_url"],
+                "is_demo": bool(row["is_demo"]),
+                "row_count": row["row_count"],
+                "column_count": row["column_count"],
+                "warnings": json.loads(row["warnings_json"] or "[]"),
+                "created_at": row["created_at"],
+                "updated_at": row["updated_at"],
+            }
+            for row in rows
+        ]
+
+    def delete_dataset(self, dataset_id: str) -> bool:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT data_path FROM datasets WHERE dataset_id = ?", (dataset_id,)
+            ).fetchone()
+            if row is None:
+                return False
+            self._conn.execute("DELETE FROM datasets WHERE dataset_id = ?", (dataset_id,))
+            self._conn.execute("DELETE FROM analyses WHERE dataset_id = ?", (dataset_id,))
+            self._conn.commit()
+        self._memory_frames.pop(dataset_id, None)
+        if row["data_path"]:
+            try:
+                Path(row["data_path"]).unlink(missing_ok=True)
+            except OSError:
+                pass
+        return True
+
+    def save_analysis(
+        self,
+        *,
+        analysis_id: str,
+        dataset_id: str,
+        owner_id: str,
+        question: str,
+        payload: dict[str, Any],
+        mode: str = "ai",
+    ) -> None:
+        now = _utc_now()
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT OR REPLACE INTO analyses (
+                    analysis_id, dataset_id, owner_id, question, mode,
+                    succeeded, final_status, payload_json, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    analysis_id,
+                    dataset_id,
+                    owner_id,
+                    question,
+                    mode,
+                    1 if payload.get("succeeded") else 0,
+                    payload.get("final_status"),
+                    json.dumps(payload, ensure_ascii=False),
+                    now,
+                ),
+            )
+            self._conn.commit()
+
+    def get_analysis(self, analysis_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT payload_json, owner_id FROM analyses WHERE analysis_id = ?",
+                (analysis_id,),
+            ).fetchone()
+        if row is None:
+            return None
+        return json.loads(row["payload_json"])
+
+    def list_analyses(
+        self,
+        *,
+        owner_id: str,
+        dataset_id: str | None = None,
+        limit: int = 25,
+    ) -> list[dict[str, Any]]:
+        with self._lock:
+            if dataset_id:
+                rows = self._conn.execute(
+                    """
+                    SELECT analysis_id, dataset_id, question, mode, succeeded, final_status, created_at, payload_json
+                    FROM analyses
+                    WHERE owner_id = ? AND dataset_id = ?
+                    ORDER BY created_at DESC
+                    LIMIT ?
+                    """,
+                    (owner_id, dataset_id, limit),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    """
+                    SELECT analysis_id, dataset_id, question, mode, succeeded, final_status, created_at, payload_json
+                    FROM analyses
+                    WHERE owner_id = ?
+                    ORDER BY created_at DESC
+                    LIMIT ?
+                    """,
+                    (owner_id, limit),
+                ).fetchall()
+        items: list[dict[str, Any]] = []
+        for row in rows:
+            payload = json.loads(row["payload_json"])
+            brief = payload.get("decision_brief") or {}
+            items.append(
+                {
+                    "analysis_id": row["analysis_id"],
+                    "dataset_id": row["dataset_id"],
+                    "question": row["question"],
+                    "mode": row["mode"],
+                    "succeeded": bool(row["succeeded"]),
+                    "final_status": row["final_status"],
+                    "headline": brief.get("headline") or brief.get("headline_fr") or "",
+                    "created_at": row["created_at"],
+                }
+            )
+        return items

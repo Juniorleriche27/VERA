@@ -1,92 +1,221 @@
-import { consumeAnalysisStream, type AnalysisEvent } from "./analysis-stream";
-import type { AnalysisResponse, DatasetUploadResponse, HealthResponse } from "@/types/vera";
+import { getStoredKoryxaToken } from "@/lib/koryxa-auth";
+import type {
+  AnalysisEvent,
+  AnalysisResponse,
+  AuthIdentity,
+  DatasetListItem,
+  DatasetOverviewResponse,
+  DatasetUploadResponse,
+  StudioCatalogResponse,
+  StudioRunResult,
+  V1StatusResponse,
+} from "@/types/vera";
 
-const FALLBACK_API_URL = "http://127.0.0.1:8000";
-export const API_BASE_URL = (process.env.NEXT_PUBLIC_VERA_API_URL || FALLBACK_API_URL).replace(/\/+$/, "");
+export const API_BASE_URL = (
+  process.env.NEXT_PUBLIC_VERA_API_URL || "http://localhost:8000"
+).replace(/\/$/, "");
 
 export class VeraApiError extends Error {
-  constructor(message: string, public readonly status?: number) {
+  status: number;
+  constructor(message: string, status: number) {
     super(message);
     this.name = "VeraApiError";
+    this.status = status;
   }
 }
 
-function detailMessage(detail: unknown): string | undefined {
-  if (typeof detail === "string") return detail;
-  if (Array.isArray(detail)) {
-    const parts = detail.flatMap((item: unknown) => {
-      if (item && typeof item === "object" && "msg" in item && typeof item.msg === "string") return [item.msg];
-      return [];
-    });
-    return parts.length ? parts.join(". ") : undefined;
+function authHeaders(extra?: Record<string, string>): Record<string, string> {
+  const headers: Record<string, string> = { ...(extra || {}) };
+  const token = getStoredKoryxaToken();
+  if (token) {
+    headers.Authorization = `Bearer ${token}`;
   }
-  return undefined;
+  return headers;
 }
 
-async function request<T>(path: string, options?: RequestInit): Promise<T> {
-  let response: Response;
+async function parseError(response: Response): Promise<string> {
   try {
-    response = await fetch(`${API_BASE_URL}${path}`, { cache: "no-store", ...options });
+    const body = (await response.json()) as { detail?: string };
+    if (typeof body.detail === "string" && body.detail.trim()) {
+      return body.detail;
+    }
   } catch {
-    throw new VeraApiError("Could not reach VERA API. Check that the backend is running and its CORS origin is configured.");
+    // fallback
   }
-  const contentType = response.headers.get("content-type") || "";
-  if (!contentType.includes("application/json")) {
-    throw new VeraApiError("The API returned an unexpected response format.", response.status);
+  if (response.status === 401) {
+    return "Connectez-vous avec votre compte KORYXA pour effectuer cette action.";
   }
-  let payload: unknown;
-  try {
-    payload = await response.json();
-  } catch {
-    throw new VeraApiError("The API returned invalid JSON.", response.status);
+  if (response.status === 503) {
+    return "Le service d'analyse est temporairement indisponible. Réessayez dans un instant.";
   }
+  return `Erreur serveur (${response.status}). Veuillez réessayer.`;
+}
+
+async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
+  const response = await fetch(`${API_BASE_URL}${path}`, {
+    ...init,
+    headers: authHeaders(
+      init?.headers as Record<string, string> | undefined
+    ),
+  });
   if (!response.ok) {
-    const detail = payload && typeof payload === "object" && "detail" in payload ? payload.detail : null;
-    throw new VeraApiError(detailMessage(detail) || `The request failed (HTTP ${response.status}).`, response.status);
+    throw new VeraApiError(await parseError(response), response.status);
   }
-  if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
-    throw new VeraApiError("The API returned an invalid response body.", response.status);
+  return (await response.json()) as T;
+}
+
+export function readableError(error: unknown): string {
+  if (error instanceof VeraApiError) return error.message;
+  if (error instanceof Error) {
+    if (error.message.includes("Failed to fetch")) {
+      return `Impossible de joindre le serveur VERA (${API_BASE_URL}). Vérifiez que le backend est démarré.`;
+    }
+    return error.message;
   }
-  return payload as T;
+  return "Une erreur inattendue est survenue.";
 }
 
 export const veraApi = {
-  health: () => request<HealthResponse>("/health"),
-  uploadDataset: (file: File) => {
+  health: () => requestJson<{ status: string; service: string }>("/health"),
+  status: () => requestJson<V1StatusResponse>("/v1/status"),
+  authMe: () => requestJson<AuthIdentity>("/v1/auth/me"),
+
+  loadDemo: (demoKey: string) =>
+    requestJson<DatasetUploadResponse>(`/v1/demos/${encodeURIComponent(demoKey)}/load`, {
+      method: "POST",
+    }),
+
+  uploadDataset: async (file: File): Promise<DatasetUploadResponse> => {
     const form = new FormData();
     form.append("file", file);
-    return request<DatasetUploadResponse>("/datasets", { method: "POST", body: form });
+    const response = await fetch(`${API_BASE_URL}/datasets`, {
+      method: "POST",
+      body: form,
+      headers: authHeaders(),
+    });
+    if (!response.ok) {
+      throw new VeraApiError(await parseError(response), response.status);
+    }
+    return (await response.json()) as DatasetUploadResponse;
   },
-  runAnalysis: (datasetId: string, question: string) =>
-    request<AnalysisResponse>("/analyses", {
+
+  importGoogleSheet: (url: string, name?: string) =>
+    requestJson<DatasetUploadResponse>("/v1/datasets/google-sheets", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ dataset_id: datasetId, question }),
+      body: JSON.stringify({ url, name: name || undefined }),
     }),
-  streamAnalysis: async (datasetId: string, question: string, onEvent: (event: AnalysisEvent) => void, signal: AbortSignal): Promise<AnalysisResponse> => {
-    let response: Response;
-    try {
-      response = await fetch(`${API_BASE_URL}/analyses/stream`, {
-        method: "POST", cache: "no-store", signal,
-        headers: { "Content-Type": "application/json", Accept: "text/event-stream" },
-        body: JSON.stringify({ dataset_id: datasetId, question }),
-      });
-    } catch (error) {
-      if (signal.aborted) throw error;
-      throw new VeraApiError("Could not reach VERA API. Check that the backend is running and its CORS origin is configured.");
-    }
-    if (!response.ok) {
-      const payload = await response.json().catch(() => null);
-      throw new VeraApiError(detailMessage(payload?.detail) || `The request failed (HTTP ${response.status}).`, response.status);
-    }
-    if (!response.headers.get("content-type")?.includes("text/event-stream") || !response.body)
-      throw new VeraApiError("The API did not return a live event stream.");
-    const analysisId = await consumeAnalysisStream(response.body, onEvent);
-    return request<AnalysisResponse>(`/analyses/${encodeURIComponent(analysisId)}`, { signal });
-  },
-  getAnalysis: (analysisId: string) => request<AnalysisResponse>(`/analyses/${encodeURIComponent(analysisId)}`),
-};
 
-export function readableError(error: unknown): string {
-  return error instanceof Error ? error.message : "An unexpected error occurred. Please try again.";
-}
+  refreshGoogleSheet: (datasetId: string) =>
+    requestJson<DatasetUploadResponse>(`/v1/datasets/${encodeURIComponent(datasetId)}/refresh`, {
+      method: "POST",
+    }),
+
+  listDatasets: () =>
+    requestJson<{ datasets: DatasetListItem[] }>("/v1/datasets"),
+
+  deleteDataset: (datasetId: string) =>
+    requestJson<{ deleted: boolean }>(`/v1/datasets/${encodeURIComponent(datasetId)}`, {
+      method: "DELETE",
+    }),
+
+  getOverview: (
+    datasetId: string,
+    opts?: { metric_column?: string; time_column?: string; group_column?: string }
+  ) => {
+    const params = new URLSearchParams();
+    if (opts?.metric_column) params.set("metric_column", opts.metric_column);
+    if (opts?.time_column) params.set("time_column", opts.time_column);
+    if (opts?.group_column) params.set("group_column", opts.group_column);
+    const qs = params.toString() ? `?${params.toString()}` : "";
+    return requestJson<DatasetOverviewResponse>(
+      `/v1/datasets/${encodeURIComponent(datasetId)}/overview${qs}`
+    );
+  },
+
+  getStudioCatalog: () => requestJson<StudioCatalogResponse>("/v1/studio/catalog"),
+
+  runStudioTool: (
+    datasetId: string,
+    tool: string,
+    bindings: Record<string, unknown>,
+    parameters: Record<string, unknown> = {}
+  ) =>
+    requestJson<StudioRunResult>(
+      `/v1/datasets/${encodeURIComponent(datasetId)}/studio/run`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ tool, bindings, parameters }),
+      }
+    ),
+
+  getAnalysis: (analysisId: string) =>
+    requestJson<AnalysisResponse>(`/analyses/${encodeURIComponent(analysisId)}`),
+
+  streamAnalysis: async (
+    datasetId: string,
+    question: string,
+    onEvent: (event: AnalysisEvent) => void,
+    signal?: AbortSignal
+  ): Promise<AnalysisResponse> => {
+    const response = await fetch(`${API_BASE_URL}/v1/assistant/stream`, {
+      method: "POST",
+      headers: authHeaders({ "Content-Type": "application/json" }),
+      body: JSON.stringify({ dataset_id: datasetId, question }),
+      signal,
+    });
+    if (!response.ok) {
+      throw new VeraApiError(await parseError(response), response.status);
+    }
+    if (!response.body) {
+      throw new VeraApiError("Flux de réponse indisponible.", 500);
+    }
+
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = "";
+    let analysisId = "";
+    let failedCode = "";
+
+    const handleBlock = (block: string) => {
+      const dataLines = block
+        .split("\n")
+        .filter((line) => line.startsWith("data:"))
+        .map((line) => line.slice(5).trim());
+      if (!dataLines.length) return;
+      try {
+        const parsed = JSON.parse(dataLines.join("\n")) as AnalysisEvent;
+        if (parsed.analysis_id) analysisId = parsed.analysis_id;
+        if (parsed.event === "analysis_failed") {
+          failedCode = String(parsed.payload?.code || "analysis_error");
+        }
+        onEvent(parsed);
+      } catch {
+        // ignore partial non-json frames
+      }
+    };
+
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const parts = buffer.split("\n\n");
+      buffer = parts.pop() || "";
+      for (const part of parts) handleBlock(part);
+    }
+    if (buffer.trim()) handleBlock(buffer);
+
+    if (failedCode) {
+      throw new VeraApiError(
+        "Je n'ai pas pu finaliser cette analyse avec cette formulation. Essayez de préciser la colonne ou la période souhaitée.",
+        502
+      );
+    }
+
+    if (!analysisId) {
+      throw new VeraApiError("L'analyse s'est terminée sans identifiant de résultat.", 500);
+    }
+    return veraApi.getAnalysis(analysisId);
+  },
+};

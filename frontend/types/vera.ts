@@ -1,95 +1,205 @@
-export type DatasetColumnRole = "time" | "dimension" | "measure" | (string & {});
-
-export interface DatasetColumnProfile {
+export interface ColumnProfile {
   name: string;
   dtype: string;
-  role: DatasetColumnRole;
+  role: "measure" | "time" | "dimension" | string;
   missing_count: number;
   missing_rate: number;
   unique_count: number;
+  min_timestamp?: string;
+  max_timestamp?: string;
 }
 
 export interface DatasetProfile {
   row_count: number;
   column_count: number;
-  columns: DatasetColumnProfile[];
+  columns: ColumnProfile[];
 }
 
 export interface DatasetUploadResponse {
   dataset_id: string;
   filename: string;
+  source_type?: string;
+  source_url?: string | null;
+  is_demo?: boolean;
   profile: DatasetProfile;
+  warnings?: string[];
+  updated_at?: string;
 }
 
-export type VerificationStatus = "not_verified" | "verified" | "rejected" | "needs_more_analysis";
-export type TraceStatus = "planned" | "completed" | "failed" | "running";
-export type JsonValue = string | number | boolean | null | JsonValue[] | { [key: string]: JsonValue };
-
-export interface VerificationCheck {
-  code: string;
-  passed: boolean;
-  severity: "critical" | "warning" | "info";
-  message: string;
+export interface DatasetListItem {
+  dataset_id: string;
+  filename: string;
+  source_type: string;
+  source_url?: string | null;
+  is_demo: boolean;
+  row_count: number;
+  column_count: number;
+  warnings: string[];
+  created_at: string;
+  updated_at: string;
 }
 
-export interface VerificationReport {
-  status: VerificationStatus;
-  trace_hash: string;
-  checks: VerificationCheck[];
-  next_decision: string;
+export interface DemoItem {
+  key: string;
+  title: string;
+  description: string;
 }
 
-export interface ReplanningOutcome {
-  status: "not_needed" | "scheduled" | "no_fallback" | "unsupported_decision" | "max_steps_reached" | string;
-  source_call_id: string;
-  decision: string;
-  reason: string;
-  source_trace_hash: string;
-  fallback_tool: string;
-  next_call_id: string;
+export interface V1StatusResponse {
+  status: string;
+  version: string;
+  engine_tool_count: number;
+  planner_provider: string;
+  knowlia_configured: boolean;
+  auth_mode: "demo" | "hybrid" | "required" | string;
+  demos: DemoItem[];
 }
 
-export interface ToolCallTrace {
-  call_id: string;
+export interface AuthIdentity {
+  user_id: string;
+  authenticated: boolean;
+  auth_mode: string;
+  role: string;
+  provider: string;
+}
+
+export interface KpiCardData {
+  column: string;
+  sum: number;
+  mean: number;
+  median: number;
+  min: number;
+  max: number;
+  count: number;
+  change_percent: number | null;
+}
+
+export interface QualityOverview {
+  score: number;
+  status_label: string;
+  completeness_percent: number;
+  missing_cells: number;
+  duplicate_rows: number;
+  outlier_count: number;
+  missing_columns: { column: string; missing_count: number }[];
+}
+
+export interface TimeseriesPoint {
+  date: string;
+  observed: number | null;
+  fitted: number | null;
+  forecast: number | null;
+  lower: number | null;
+  upper: number | null;
+  is_anomaly: boolean;
+}
+
+export interface TimeseriesOverview {
+  time_column: string;
+  metric_column: string;
+  period_count: number;
+  trend: {
+    slope?: number | null;
+    direction?: string;
+    r_squared?: number | null;
+  };
+  change_point: {
+    timestamp: string;
+    left_mean: number | null;
+    right_mean: number | null;
+  } | null;
+  anomalies: { date: string; value: number; score: number }[];
+  forecast_meta: {
+    selected_model: string;
+    horizon: number;
+    coverage: number | null;
+    total_predicted: number;
+  } | null;
+  points: TimeseriesPoint[];
+}
+
+export interface BreakdownOverview {
+  group_column: string;
+  metric_column: string;
+  items: {
+    group: string;
+    total: number;
+    mean: number;
+    count: number;
+    share_percent: number;
+  }[];
+  significance: {
+    test: string;
+    p_value: number | null;
+    significant: boolean;
+    summary_fr: string;
+  } | null;
+}
+
+export interface DatasetPreview {
+  columns: string[];
+  rows: Record<string, string | number | null>[];
+  total_rows: number;
+  shown_rows: number;
+}
+
+export interface DatasetOverviewResponse {
+  selected: {
+    metric_column: string | null;
+    time_column: string | null;
+    group_column: string | null;
+  };
+  available_columns: {
+    measures: string[];
+    times: string[];
+    dimensions: string[];
+  };
+  kpis: KpiCardData[];
+  quality: QualityOverview;
+  timeseries: TimeseriesOverview | null;
+  breakdown: BreakdownOverview | null;
+  highlights_fr: string[];
+  suggested_questions: string[];
+  preview: DatasetPreview;
+}
+
+export interface StudioToolInput {
+  key: string;
+  label: string;
+  role: "measure" | "measure_multi" | "time" | "dimension" | "select" | "text" | "date_text";
+  required?: boolean;
+  options?: string[];
+  default?: string;
+}
+
+export interface StudioToolParam {
+  key: string;
+  label: string;
+  type: "integer" | "number";
+  default: number;
+  min?: number;
+  max?: number;
+}
+
+export interface StudioToolDef {
   tool: string;
-  objective: string;
-  reason: string;
-  parameters: Record<string, JsonValue>;
-  bindings: Record<string, JsonValue>;
-  source_call_ids: string[];
-  status: TraceStatus;
-  verification_status: VerificationStatus;
-  trace_hash: string;
-  deterministic_result: Record<string, JsonValue> | null;
-  next_decision: string;
-  execution_error?: string;
+  family: string;
+  family_label: string;
+  label: string;
+  summary: string;
+  inputs: StudioToolInput[];
+  parameters: StudioToolParam[];
 }
 
-export interface AnalysisStep {
-  index: number;
-  trace: ToolCallTrace;
-  report: VerificationReport | null;
-  replanning: ReplanningOutcome | null;
-}
-
-export interface EvidenceItem {
-  call_id: string;
-  tool: string;
-  trace_hash: string;
-  objective: string;
-  result: Record<string, JsonValue>;
-  source_call_ids: string[];
-}
-
-export interface DecisionBrief {
-  question: string;
-  headline: string;
-  findings: string[];
-  caveats: string[];
-  next_action: string;
-  evidence: { question: string; items: EvidenceItem[] };
-  tools_used: string[];
-  evidence_count: number;
+export interface StudioCatalogResponse {
+  total_engine_tools: number;
+  featured_tools: StudioToolDef[];
+  all_engine_tools: {
+    name: string;
+    category: string;
+    source: string;
+    description: string;
+  }[];
 }
 
 export interface VisualizationSeries {
@@ -101,13 +211,101 @@ export interface VisualizationSeries {
 
 export interface VisualizationSpec {
   chartType: "line" | "bar" | string;
-  meta: { title: string; description: string; footer: string };
+  meta: {
+    title: string;
+    description: string;
+    footer: string;
+  };
   xKey: string;
   series: VisualizationSeries[];
   data: Record<string, string | number | null>[];
-  evidence: { call_id: string; trace_hash: string; tool: string };
-  annotations?: { type: string; label: string; value: string | number }[];
-  bands?: { lowerKey: string; upperKey: string; label: string }[];
+  evidence: {
+    call_id: string;
+    trace_hash: string;
+    tool: string;
+  };
+  annotations: { type: string; label: string; value: string }[];
+  bands: { lowerKey: string; upperKey: string; label: string }[];
+}
+
+export interface StudioRunResult {
+  call_id: string;
+  tool: string;
+  verification_status: string;
+  trace_hash: string;
+  headline_fr: string;
+  findings_fr: string[];
+  chart: VisualizationSpec | null;
+  report: {
+    status: string;
+    passed: boolean;
+    checks: { code: string; passed: boolean; severity: string; message: string }[];
+  };
+  raw_result: Record<string, unknown>;
+}
+
+export interface FrenchSummary {
+  headline_fr: string;
+  summary_fr: string;
+  findings_fr: string[];
+  actions_fr: string[];
+  caveats_fr: string[];
+  narrator: string;
+}
+
+export interface ToolCallTracePayload {
+  call_id: string;
+  tool: string;
+  objective: string;
+  reason: string;
+  parameters: Record<string, unknown>;
+  bindings: Record<string, unknown>;
+  status: string;
+  deterministic_result: Record<string, unknown> | null;
+  verification_status: string;
+  next_decision: string;
+  source_call_ids: string[];
+  execution_error: string;
+  trace_hash: string;
+}
+
+export interface PipelineStepPayload {
+  index: number;
+  trace: ToolCallTracePayload;
+  report: {
+    status: string;
+    passed: boolean;
+    trace_hash: string;
+    checks: { code: string; passed: boolean; severity: string; message: string }[];
+  } | null;
+  replanning: {
+    status: string;
+    decision: string;
+    reason: string;
+    fallback_tool?: string;
+  } | null;
+}
+
+export interface DecisionBriefPayload {
+  question: string;
+  headline: string;
+  findings: string[];
+  caveats: string[];
+  next_action: string;
+  tools_used: string[];
+  evidence_count: number;
+  french_summary?: FrenchSummary;
+  evidence: {
+    question: string;
+    items: {
+      call_id: string;
+      tool: string;
+      trace_hash: string;
+      objective: string;
+      result: Record<string, unknown>;
+      source_call_ids: string[];
+    }[];
+  };
 }
 
 export interface AnalysisResponse {
@@ -116,11 +314,17 @@ export interface AnalysisResponse {
   question: string;
   succeeded: boolean;
   exhausted: boolean;
-  final_status: VerificationStatus | null;
-  steps: AnalysisStep[];
-  decision_brief: DecisionBrief | null;
+  unresolved_call_ids: string[];
+  steps: PipelineStepPayload[];
+  final_status: string | null;
+  decision_brief: DecisionBriefPayload | null;
   visualizations: VisualizationSpec[];
-  unresolved_call_ids?: string[];
 }
 
-export interface HealthResponse { status: string; service: string }
+export interface AnalysisEvent {
+  event: string;
+  analysis_id: string;
+  seq: number;
+  timestamp: string;
+  payload: Record<string, unknown>;
+}
