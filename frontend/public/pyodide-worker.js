@@ -6,6 +6,7 @@
 const PYODIDE_INDEX_URL = "https://cdn.jsdelivr.net/pyodide/v0.27.5/full/";
 let pyodide = null;
 let initialized = false;
+let initPromise = null;
 
 const BOOTSTRAP_PYTHON = `
 import ast
@@ -206,13 +207,35 @@ def _vera_reset_namespace():
 
 async function ensureInitialized(id) {
   if (initialized && pyodide) return;
-  self.postMessage({ id, type: "status", status: "loading", message: "Chargement du moteur Python (WebAssembly)..." });
-  importScripts(PYODIDE_INDEX_URL + "pyodide.js");
-  pyodide = await self.loadPyodide({ indexURL: PYODIDE_INDEX_URL });
-  self.postMessage({ id, type: "status", status: "loading", message: "Installation de pandas, numpy et matplotlib..." });
-  await pyodide.loadPackage(["pandas", "numpy", "matplotlib", "scipy"]);
-  await pyodide.runPythonAsync(BOOTSTRAP_PYTHON);
-  initialized = true;
+  if (!initPromise) {
+    initPromise = (async () => {
+      self.postMessage({
+        id,
+        type: "status",
+        status: "loading",
+        message: "Chargement du moteur Python (WebAssembly)...",
+      });
+      if (!self.loadPyodide) {
+        importScripts(PYODIDE_INDEX_URL + "pyodide.js");
+      }
+      if (!pyodide) {
+        pyodide = await self.loadPyodide({ indexURL: PYODIDE_INDEX_URL });
+      }
+      self.postMessage({
+        id,
+        type: "status",
+        status: "loading",
+        message: "Installation de pandas, numpy, matplotlib et sqlite3...",
+      });
+      await pyodide.loadPackage(["pandas", "numpy", "matplotlib", "scipy", "sqlite3"]);
+      await pyodide.runPythonAsync(BOOTSTRAP_PYTHON);
+      initialized = true;
+    })().catch((err) => {
+      initPromise = null;
+      throw err;
+    });
+  }
+  await initPromise;
 }
 
 self.onmessage = async (event) => {
