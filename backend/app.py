@@ -1,26 +1,69 @@
 from __future__ import annotations
 
-from io import BytesIO
+from pathlib import Path
 from typing import Any, Callable
 from uuid import uuid4
 
-import pandas as pd
-from fastapi import FastAPI, File, HTTPException, UploadFile, status
+from fastapi import FastAPI, File, HTTPException, Query, Request, UploadFile, status
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import StreamingResponse
+import pandas as pd
 from pydantic import BaseModel, Field
 
+from agent.analytics_executor import AnalyticsToolExecutor
+from agent.knowlia_planner import KnowliaClient, KnowliaNarrator, KnowliaPlanner
+from agent.local_planner import LocalIntentPlanner
 from agent.meta_planner import MetaModelConfigurationError, MetaModelError, MetaModelPlanner
 from agent.pipeline import PipelineError
-from fastapi.responses import StreamingResponse
 from backend.analysis import _brief_payload, run_analysis
-from backend.streaming import analysis_stream
 from backend.config import AppSettings, get_settings
-from backend.data_preparation import DatasetPreparationError, prepare_dataset
+from backend.identity import KoryxaIdentityVerifier
+from backend.ingestion import (
+    IngestionError,
+    RemoteSourceError,
+    UnsupportedFormatError,
+    fetch_google_sheet,
+    parse_tabular_upload,
+)
+from backend.overview import build_dataset_overview, build_dataset_preview
+from backend.storage import VeraStore
+from backend.streaming import analysis_stream
+from backend.studio import StudioExecutionError, get_studio_catalog, run_studio_tool
+
+
+_REPO_ROOT = Path(__file__).resolve().parent.parent
+_DEMO_CATALOG: dict[str, dict[str, str]] = {
+    "whatsapp_tiktok": {
+        "key": "whatsapp_tiktok",
+        "title": "Boutique WhatsApp & TikTok (60 jours)",
+        "description": "Ventes quotidiennes, coûts, budget pub et bénéfices sur 3 canaux (WhatsApp, TikTok, Boutique) avec promo et pics.",
+        "filename": "vera_whatsapp_tiktok_demo.csv",
+        "path": str(_REPO_ROOT / "demo" / "vera_whatsapp_tiktok_demo.csv"),
+    },
+    "sales_campaign": {
+        "key": "sales_campaign",
+        "title": "Campagne Marketing & Ventes (Régions)",
+        "description": "Données de ventes multi-régions avec série de contrôle pour analyser tendance, rupture et impact causal.",
+        "filename": "vera_sales_campaign_demo.csv",
+        "path": str(_REPO_ROOT / "demo" / "vera_sales_campaign_demo.csv"),
+    },
+}
 
 
 class AnalysisRequest(BaseModel):
     dataset_id: str = Field(min_length=1)
     question: str = Field(min_length=1)
+
+
+class GoogleSheetImportRequest(BaseModel):
+    url: str = Field(min_length=10)
+    name: str | None = None
+
+
+class StudioRunRequest(BaseModel):
+    tool: str = Field(min_length=1)
+    bindings: dict[str, Any] = Field(default_factory=dict)
+    parameters: dict[str, Any] = Field(default_factory=dict)
 
 
 def _safe_dataset_profile(frame: pd.DataFrame) -> dict[str, Any]:
@@ -58,6 +101,20 @@ def _safe_dataset_profile(frame: pd.DataFrame) -> dict[str, Any]:
     }
 
 
+def _default_planner_factory(config: AppSettings) -> Callable[[], Any]:
+    mode = config.planner_provider
+    if mode == "knowlia" or (mode == "auto" and config.knowlia_api_key):
+        def _knowlia_factory() -> Any:
+            return KnowliaPlanner(
+                base_url=config.knowlia_base_url,
+                api_key=config.knowlia_api_key,
+                tenant_id=config.knowlia_tenant_id,
+                model=config.knowlia_model or None,
+            )
+        return _knowlia_factory
+    return MetaModelPlanner
+
+
 def create_app(
     planner_factory: Callable[[], Any] | None = None,
     settings: AppSettings | None = None,
@@ -66,34 +123,161 @@ def create_app(
     app = FastAPI(
         title=config.app_name,
         version=config.app_version,
-        description="Verifiable Analytics Agent API",
+        description="VERA V1 — Verifiable Data Analysis Platform",
     )
 
-    if config.cors_origins:
+    if config.cors_origins or config.cors_origin_regex:
         app.add_middleware(
             CORSMiddleware,
             allow_origins=list(config.cors_origins),
+            allow_origin_regex=config.cors_origin_regex or None,
             allow_credentials=True,
             allow_methods=["*"],
             allow_headers=["*"],
         )
 
+    store = VeraStore(db_path=config.database_path, data_dir=config.datasets_dir)
+    identity_verifier = KoryxaIdentityVerifier(config)
+    knowlia_client = KnowliaClient(
+        base_url=config.knowlia_base_url,
+        api_key=config.knowlia_api_key,
+        tenant_id=config.knowlia_tenant_id,
+        model=config.knowlia_model or None,
+    )
+    narrator = KnowliaNarrator(knowlia_client) if planner_factory is None else None
+
     app.state.settings = config
+    app.state.store = store
     app.state.datasets = {}
     app.state.analyses = {}
-    app.state.planner_factory = planner_factory or MetaModelPlanner
+    app.state.planner_factory = planner_factory or _default_planner_factory(config)
+    app.state.identity_verifier = identity_verifier
+    app.state.narrator = narrator
+
+    def _get_dataset_record(dataset_id: str, owner_id: str | None = None) -> dict[str, Any]:
+        record = app.state.datasets.get(dataset_id)
+        if record is None:
+            record = store.get_dataset(dataset_id)
+            if record is not None:
+                app.state.datasets[dataset_id] = record
+        if record is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Dataset not found.",
+            )
+        if (
+            owner_id is not None
+            and not record.get("is_demo", False)
+            and record.get("owner_id") not in {None, "guest_demo", owner_id}
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Vous n'avez pas accès à ce jeu de données.",
+            )
+        return record
+
+    def _store_ingested(
+        *,
+        owner_id: str,
+        filename: str,
+        frame: pd.DataFrame,
+        source_type: str,
+        source_url: str | None = None,
+        is_demo: bool = False,
+        warnings: tuple[str, ...] | list[str] = (),
+        dataset_id: str | None = None,
+    ) -> dict[str, Any]:
+        did = dataset_id or uuid4().hex
+        profile = _safe_dataset_profile(frame)
+        record = store.save_dataset(
+            dataset_id=did,
+            owner_id=owner_id,
+            filename=filename,
+            source_type=source_type,
+            source_url=source_url,
+            is_demo=is_demo,
+            frame=frame,
+            profile=profile,
+            warnings=warnings,
+        )
+        app.state.datasets[did] = record
+        return record
 
     @app.get("/health")
     def health() -> dict[str, str]:
         return {"status": "ok", "service": "vera-api"}
 
+    @app.get("/v1/status")
+    def v1_status() -> dict[str, Any]:
+        executor = AnalyticsToolExecutor()
+        active_provider = (
+            "knowlia"
+            if (config.planner_provider == "knowlia" or (config.planner_provider == "auto" and config.knowlia_api_key))
+            else "meta_model_api"
+        )
+        return {
+            "status": "ok",
+            "version": config.app_version,
+            "engine_tool_count": executor.tool_count,
+            "planner_provider": active_provider,
+            "knowlia_configured": bool(config.knowlia_api_key),
+            "auth_mode": config.auth_mode,
+            "demos": [
+                {"key": item["key"], "title": item["title"], "description": item["description"]}
+                for item in _DEMO_CATALOG.values()
+            ],
+        }
+
+    @app.get("/v1/auth/me")
+    def auth_me(request: Request) -> dict[str, Any]:
+        ident = identity_verifier.resolve(request, require_auth=False)
+        return ident.as_dict()
+
+    @app.get("/v1/demos")
+    def list_demos() -> dict[str, Any]:
+        return {
+            "demos": [
+                {"key": item["key"], "title": item["title"], "description": item["description"]}
+                for item in _DEMO_CATALOG.values()
+            ]
+        }
+
+    @app.post("/v1/demos/{demo_key}/load", status_code=status.HTTP_201_CREATED)
+    def load_demo(demo_key: str, request: Request) -> dict[str, Any]:
+        meta = _DEMO_CATALOG.get(demo_key)
+        if meta is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Démo introuvable.")
+        ident = identity_verifier.resolve(request, require_auth=False)
+        path = Path(meta["path"])
+        if not path.exists():
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Fichier de démo introuvable.")
+        ingested = parse_tabular_upload(meta["filename"], path.read_bytes())
+        record = _store_ingested(
+            owner_id=ident.user_id,
+            filename=meta["filename"],
+            frame=ingested.frame,
+            source_type="demo",
+            is_demo=True,
+            warnings=ingested.warnings,
+        )
+        return {
+            "dataset_id": record["dataset_id"],
+            "filename": record["filename"],
+            "source_type": record["source_type"],
+            "is_demo": True,
+            "profile": record["profile"],
+            "warnings": record["warnings"],
+        }
+
     @app.post("/datasets", status_code=status.HTTP_201_CREATED)
-    async def upload_dataset(file: UploadFile = File(...)) -> dict[str, Any]:
+    async def upload_dataset(request: Request, file: UploadFile = File(...)) -> dict[str, Any]:
+        ident = identity_verifier.resolve(request, require_auth=True)
         filename = file.filename or "dataset.csv"
-        if not filename.lower().endswith(".csv"):
+        lower = filename.lower()
+        if not (lower.endswith(".csv") or lower.endswith(".xlsx")):
             raise HTTPException(
                 status_code=status.HTTP_415_UNSUPPORTED_MEDIA_TYPE,
-                detail="Only CSV datasets are supported in VERA API v1.",
+                detail="Only CSV (.csv) and Excel (.xlsx) datasets are supported in VERA V1.",
             )
 
         raw = await file.read(config.max_upload_bytes + 1)
@@ -112,86 +296,241 @@ def create_app(
             )
 
         try:
-            frame = pd.read_csv(BytesIO(raw))
-        except Exception as exc:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Could not parse CSV dataset. Check its encoding and CSV structure.",
-            ) from exc
+            ingested = parse_tabular_upload(filename, raw)
+        except UnsupportedFormatError as exc:
+            raise HTTPException(status_code=status.HTTP_415_UNSUPPORTED_MEDIA_TYPE, detail=str(exc)) from exc
+        except IngestionError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
 
-        if frame.empty or len(frame.columns) == 0:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Dataset must contain at least one row and one column.",
-            )
-
-        try:
-            prepared = prepare_dataset(frame)
-        except DatasetPreparationError as exc:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail=str(exc),
-            ) from exc
-
-        frame = prepared.frame
-        dataset_id = uuid4().hex
-        profile = _safe_dataset_profile(frame)
-        app.state.datasets[dataset_id] = {
-            "filename": filename,
-            "frame": frame,
-            "profile": profile,
-        }
-
+        record = _store_ingested(
+            owner_id=ident.user_id,
+            filename=ingested.filename,
+            frame=ingested.frame,
+            source_type=ingested.source_type,
+            warnings=ingested.warnings,
+        )
         return {
-            "dataset_id": dataset_id,
-            "filename": filename,
-            "profile": profile,
+            "dataset_id": record["dataset_id"],
+            "filename": record["filename"],
+            "profile": record["profile"],
         }
 
-    def analysis_input(request: AnalysisRequest) -> tuple[dict[str, Any], str]:
-        dataset = app.state.datasets.get(request.dataset_id)
-        if dataset is None:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail="Dataset not found.",
-            )
+    @app.post("/v1/datasets/google-sheets", status_code=status.HTTP_201_CREATED)
+    def import_google_sheet(payload: GoogleSheetImportRequest, request: Request) -> dict[str, Any]:
+        ident = identity_verifier.resolve(request, require_auth=True)
+        try:
+            ingested = fetch_google_sheet(payload.url, max_bytes=config.max_upload_bytes)
+        except RemoteSourceError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+        except IngestionError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
 
-        question = request.question.strip()
+        display_name = (payload.name or "").strip() or ingested.filename
+        record = _store_ingested(
+            owner_id=ident.user_id,
+            filename=display_name,
+            frame=ingested.frame,
+            source_type="google_sheets",
+            source_url=ingested.source_url,
+            warnings=ingested.warnings,
+        )
+        return {
+            "dataset_id": record["dataset_id"],
+            "filename": record["filename"],
+            "source_type": record["source_type"],
+            "source_url": record["source_url"],
+            "profile": record["profile"],
+            "warnings": record["warnings"],
+        }
+
+    @app.post("/v1/datasets/{dataset_id}/refresh")
+    def refresh_google_sheet(dataset_id: str, request: Request) -> dict[str, Any]:
+        ident = identity_verifier.resolve(request, require_auth=True)
+        existing = _get_dataset_record(dataset_id, owner_id=ident.user_id)
+        if existing.get("source_type") != "google_sheets" or not existing.get("source_url"):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Seuls les jeux de données liés à Google Sheets peuvent être actualisés.",
+            )
+        try:
+            ingested = fetch_google_sheet(existing["source_url"], max_bytes=config.max_upload_bytes)
+        except (RemoteSourceError, IngestionError) as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+        record = _store_ingested(
+            dataset_id=dataset_id,
+            owner_id=existing["owner_id"],
+            filename=existing["filename"],
+            frame=ingested.frame,
+            source_type="google_sheets",
+            source_url=existing["source_url"],
+            warnings=ingested.warnings,
+        )
+        return {
+            "dataset_id": record["dataset_id"],
+            "filename": record["filename"],
+            "source_type": record["source_type"],
+            "source_url": record["source_url"],
+            "profile": record["profile"],
+            "warnings": record["warnings"],
+            "updated_at": record["updated_at"],
+        }
+
+    @app.get("/v1/datasets")
+    def list_datasets(request: Request) -> dict[str, Any]:
+        ident = identity_verifier.resolve(request, require_auth=False)
+        return {"datasets": store.list_datasets(ident.user_id)}
+
+    @app.delete("/v1/datasets/{dataset_id}")
+    def delete_dataset(dataset_id: str, request: Request) -> dict[str, Any]:
+        ident = identity_verifier.resolve(request, require_auth=True)
+        _get_dataset_record(dataset_id, owner_id=ident.user_id)
+        app.state.datasets.pop(dataset_id, None)
+        store.delete_dataset(dataset_id)
+        return {"deleted": True, "dataset_id": dataset_id}
+
+    @app.get("/v1/datasets/{dataset_id}/preview")
+    def dataset_preview(dataset_id: str, request: Request) -> dict[str, Any]:
+        ident = identity_verifier.resolve(request, require_auth=False)
+        record = _get_dataset_record(dataset_id, owner_id=ident.user_id)
+        return build_dataset_preview(record["frame"])
+
+    @app.get("/v1/datasets/{dataset_id}/overview")
+    def dataset_overview(
+        dataset_id: str,
+        request: Request,
+        metric_column: str | None = Query(default=None),
+        time_column: str | None = Query(default=None),
+        group_column: str | None = Query(default=None),
+    ) -> dict[str, Any]:
+        ident = identity_verifier.resolve(request, require_auth=False)
+        record = _get_dataset_record(dataset_id, owner_id=ident.user_id)
+        return build_dataset_overview(
+            record["frame"],
+            record["profile"],
+            metric_column=metric_column,
+            time_column=time_column,
+            group_column=group_column,
+        )
+
+    @app.get("/v1/studio/catalog")
+    def studio_catalog() -> dict[str, Any]:
+        return get_studio_catalog()
+
+    @app.post("/v1/datasets/{dataset_id}/studio/run")
+    def studio_run(dataset_id: str, payload: StudioRunRequest, request: Request) -> dict[str, Any]:
+        ident = identity_verifier.resolve(request, require_auth=False)
+        record = _get_dataset_record(dataset_id, owner_id=ident.user_id)
+        try:
+            return run_studio_tool(
+                frame=record["frame"],
+                tool=payload.tool,
+                bindings=payload.bindings,
+                parameters=payload.parameters,
+            )
+        except StudioExecutionError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+    @app.get("/v1/analyses")
+    def list_analyses(request: Request, dataset_id: str | None = Query(default=None)) -> dict[str, Any]:
+        ident = identity_verifier.resolve(request, require_auth=False)
+        return {"analyses": store.list_analyses(owner_id=ident.user_id, dataset_id=dataset_id)}
+
+    def analysis_input(request: Request, payload: AnalysisRequest) -> tuple[dict[str, Any], str, str]:
+        ident = identity_verifier.resolve(request, require_auth=False)
+        dataset = _get_dataset_record(payload.dataset_id, owner_id=ident.user_id)
+        if not dataset.get("is_demo", False) and not ident.authenticated and config.auth_mode in {"hybrid", "required"}:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Connectez-vous avec votre compte KORYXA pour analyser ce jeu de données.",
+            )
+        question = payload.question.strip()
         if not question:
             raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                status_code=422,
                 detail="Question must not be blank.",
             )
-
-        return dataset, question
+        return dataset, question, ident.user_id
 
     @app.post("/analyses", status_code=status.HTTP_201_CREATED)
-    def create_analysis(request: AnalysisRequest) -> dict[str, Any]:
-        dataset, question = analysis_input(request)
+    def create_analysis(payload: AnalysisRequest, request: Request) -> dict[str, Any]:
+        dataset, question, owner_id = analysis_input(request, payload)
         try:
             return run_analysis(
-                analysis_id=uuid4().hex, dataset_id=request.dataset_id, question=question,
-                dataset=dataset, planner_factory=app.state.planner_factory, analyses=app.state.analyses,
+                analysis_id=uuid4().hex,
+                dataset_id=payload.dataset_id,
+                question=question,
+                dataset=dataset,
+                planner_factory=app.state.planner_factory,
+                analyses=app.state.analyses,
+                narrator=app.state.narrator,
+                store=store,
+                owner_id=owner_id,
             )
         except MetaModelConfigurationError as exc:
             raise HTTPException(status_code=503, detail="Planning provider is not configured.") from exc
         except (MetaModelError, PipelineError) as exc:
-            raise HTTPException(status_code=502, detail="Planning provider could not produce a valid analysis plan. Please retry.") from exc
+            raise HTTPException(
+                status_code=502,
+                detail="Planning provider could not produce a valid analysis plan. Please retry.",
+            ) from exc
 
     @app.post("/analyses/stream")
-    async def stream_analysis(request: AnalysisRequest) -> StreamingResponse:
-        dataset, question = analysis_input(request)
+    async def stream_analysis(payload: AnalysisRequest, request: Request) -> StreamingResponse:
+        dataset, question, owner_id = analysis_input(request, payload)
         return StreamingResponse(
-            analysis_stream(analysis_id=uuid4().hex, dataset_id=request.dataset_id, question=question,
-                            dataset=dataset, planner_factory=app.state.planner_factory,
-                            analyses=app.state.analyses),
+            analysis_stream(
+                analysis_id=uuid4().hex,
+                dataset_id=payload.dataset_id,
+                question=question,
+                dataset=dataset,
+                planner_factory=app.state.planner_factory,
+                analyses=app.state.analyses,
+                narrator=app.state.narrator,
+                store=store,
+                owner_id=owner_id,
+            ),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-store, no-transform", "X-Accel-Buffering": "no"},
+        )
+
+    def _v1_assistant_planner_factory() -> Any:
+        if config.knowlia_api_key:
+            return KnowliaPlanner(
+                base_url=config.knowlia_base_url,
+                api_key=config.knowlia_api_key,
+                tenant_id=config.knowlia_tenant_id,
+                model=config.knowlia_model or None,
+            )
+        return LocalIntentPlanner()
+
+    @app.post("/v1/assistant/stream")
+    async def v1_stream_assistant(payload: AnalysisRequest, request: Request) -> StreamingResponse:
+        dataset, question, owner_id = analysis_input(request, payload)
+        factory = (
+            planner_factory
+            if planner_factory is not None
+            else _v1_assistant_planner_factory
+        )
+        return StreamingResponse(
+            analysis_stream(
+                analysis_id=uuid4().hex,
+                dataset_id=payload.dataset_id,
+                question=question,
+                dataset=dataset,
+                planner_factory=factory,
+                analyses=app.state.analyses,
+                narrator=app.state.narrator,
+                store=store,
+                owner_id=owner_id,
+            ),
             media_type="text/event-stream",
             headers={"Cache-Control": "no-store, no-transform", "X-Accel-Buffering": "no"},
         )
 
     @app.get("/analyses/{analysis_id}")
     def get_analysis(analysis_id: str) -> dict[str, Any]:
-        analysis = app.state.analyses.get(analysis_id)
+        analysis = app.state.analyses.get(analysis_id) or store.get_analysis(analysis_id)
         if analysis is None:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,

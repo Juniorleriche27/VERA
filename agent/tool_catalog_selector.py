@@ -177,15 +177,15 @@ class ToolCatalogSelector:
         def contains(*phrases: str) -> bool:
             return any(re.search(r"(?<!\w)" + re.escape(p) + r"(?!\w)", q) for p in phrases)
 
-        decline = contains("decline", "declining", "decrease", "decreased", "drop", "dropped", "fall", "falling", "baisse", "diminue", "diminué")
-        temporal = decline or contains("time", "over time", "trend", "date", "month", "week", "year", "growth", "trajectory", "evolution", "évolution", "tendance", "evolving")
-        change = contains("when", "when did", "began", "start", "started", "start of decline", "change point", "changepoint", "shift", "break", "breakpoint", "structural change", "structural shift", "regime change", "sudden drop", "quand")
+        decline = contains("decline", "declining", "decrease", "decreased", "drop", "dropped", "fall", "falling", "baisse", "diminue", "diminué", "chute", "chuté")
+        temporal = decline or contains("time", "over time", "trend", "date", "month", "week", "year", "growth", "trajectory", "evolution", "évolution", "tendance", "evolving", "hausse", "progression", "jour", "mois", "semaine", "temps")
+        change = contains("when", "when did", "began", "start", "started", "start of decline", "change point", "changepoint", "shift", "break", "breakpoint", "structural change", "structural shift", "regime change", "sudden drop", "quand", "rupture", "bascule", "changement")
         # Asking why a measured quantity declined also calls for determining
         # when the decline began, but ordinary decline alone is not a break claim.
         change = change or (decline and contains("why", "explain", "cause", "what changed", "pourquoi"))
-        groups = contains("region", "regions", "région", "régions", "segment", "segments", "product", "products", "channel", "channels", "group", "groups", "across", "compare", "difference", "different", "differently", "differs", "contribution")
+        groups = contains("region", "regions", "région", "régions", "segment", "segments", "product", "products", "produit", "produits", "channel", "channels", "canal", "canaux", "group", "groups", "groupe", "groupes", "across", "compare", "comparer", "difference", "différence", "ecart", "écart", "different", "differently", "differs", "contribution", "meilleur", "meilleurs", "performent")
         groups = groups or (decline and "dimension" in roles and contains("why", "explain", "cause", "pourquoi"))
-        causal = contains("campaign", "promotion", "intervention", "treatment", "impact", "effect", "effective", "causal", "campagne", "improve", "improved", "improvement")
+        causal = contains("campaign", "promotion", "promo", "intervention", "treatment", "impact", "effect", "effet", "effective", "efficace", "rentable", "causal", "campagne", "improve", "improved", "improvement")
         return {name for name, active in (("temporal", temporal), ("change", change), ("groups", groups), ("causal", causal)) if active}
 
     @staticmethod
