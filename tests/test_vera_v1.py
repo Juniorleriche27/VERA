@@ -423,4 +423,15 @@ def test_multisheet_excel_skips_merged_summary_dashboard_and_allows_sheet_switch
     ]
     assert any("feuille de synthèse" in w for w in sw_body["warnings"])
 
+    # Verify paginated preview and CSV export endpoint for Notebook Pyodide kernel
+    prev = client.get(f"/v1/datasets/{did}/preview?offset=1&limit=1")
+    assert prev.status_code == 200
+    assert prev.json()["offset"] == 1
+    assert prev.json()["shown_rows"] == 1
+
+    csv_resp = client.get(f"/v1/datasets/{did}/csv")
+    assert csv_resp.status_code == 200
+    assert "text/csv" in csv_resp.headers["content-type"]
+    assert "Catégorie,Nb Commandes,CA Net" in csv_resp.text
+
 

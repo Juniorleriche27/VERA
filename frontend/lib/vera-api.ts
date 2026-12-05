@@ -152,6 +152,18 @@ export const veraApi = {
     );
   },
 
+  getDatasetCsv: async (datasetId: string): Promise<string> => {
+    const headers = await authHeaders();
+    const response = await fetch(
+      `${API_BASE_URL}/v1/datasets/${encodeURIComponent(datasetId)}/csv`,
+      { headers }
+    );
+    if (!response.ok) {
+      throw new VeraApiError(await parseError(response), response.status);
+    }
+    return response.text();
+  },
+
   getOverview: (
     datasetId: string,
     opts?: { metric_column?: string; time_column?: string; group_column?: string }

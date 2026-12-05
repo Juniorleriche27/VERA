@@ -1,6 +1,7 @@
 "use client";
 
 import {
+  Code2,
   FileSpreadsheet,
   FolderPlus,
   LayoutDashboard,
@@ -13,7 +14,7 @@ import {
 } from "lucide-react";
 import type { DatasetListItem, DatasetUploadResponse } from "@/types/vera";
 
-export type WorkspaceTab = "overview" | "assistant" | "studio";
+export type WorkspaceTab = "overview" | "assistant" | "studio" | "notebook";
 
 interface SidebarProps {
   activeTab: WorkspaceTab;
@@ -65,6 +66,12 @@ export function Sidebar({
       label: "Studio d'analyses",
       hint: "Méthodes directes",
       icon: SlidersHorizontal,
+    },
+    {
+      id: "notebook",
+      label: "Notebook",
+      hint: "Python & SQL",
+      icon: Code2,
     },
   ];
 

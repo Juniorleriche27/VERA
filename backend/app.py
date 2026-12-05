@@ -6,7 +6,7 @@ from uuid import uuid4
 
 from fastapi import FastAPI, File, Form, HTTPException, Query, Request, UploadFile, status
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import StreamingResponse
+from fastapi.responses import Response, StreamingResponse
 import pandas as pd
 from pydantic import BaseModel, Field
 
@@ -527,6 +527,17 @@ def create_app(
         ident = identity_verifier.resolve(request, require_auth=False)
         record = _get_dataset_record(dataset_id, owner_id=ident.user_id)
         return build_dataset_preview(record["frame"], max_rows=limit, offset=offset)
+
+    @app.get("/v1/datasets/{dataset_id}/csv")
+    def dataset_csv(dataset_id: str, request: Request) -> Response:
+        ident = identity_verifier.resolve(request, require_auth=False)
+        record = _get_dataset_record(dataset_id, owner_id=ident.user_id)
+        csv_text = record["frame"].to_csv(index=False)
+        return Response(
+            content=csv_text,
+            media_type="text/csv; charset=utf-8",
+            headers={"Cache-Control": "no-store"},
+        )
 
     @app.get("/v1/datasets/{dataset_id}/overview")
     def dataset_overview(

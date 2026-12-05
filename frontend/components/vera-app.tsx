@@ -1,12 +1,25 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
+import dynamic from "next/dynamic";
 import { AssistantTab, type ChatTurn } from "@/components/assistant-tab";
 import { ImportHub } from "@/components/import-hub";
 import { OverviewTab } from "@/components/overview-tab";
 import { Sidebar, type WorkspaceTab } from "@/components/sidebar";
 import { StudioTab } from "@/components/studio-tab";
 import { TopBar } from "@/components/top-bar";
+
+const NotebookTab = dynamic(
+  () => import("@/components/notebook-tab").then((m) => m.NotebookTab),
+  {
+    ssr: false,
+    loading: () => (
+      <div className="flex h-full items-center justify-center p-8 text-sm text-slate-500">
+        Chargement du Notebook Python &amp; SQL...
+      </div>
+    ),
+  }
+);
 import { readableError, veraApi } from "@/lib/vera-api";
 import type {
   AnalysisEvent,
@@ -431,6 +444,14 @@ export function VeraApp() {
                   setStudioError(null);
                 }}
                 onRunTool={(t, b, p) => void handleRunStudioTool(t, b, p)}
+              />
+            )}
+
+            {tab === "notebook" && (
+              <NotebookTab
+                key={`${dataset.dataset_id}:${dataset.sheet_name || "default"}`}
+                dataset={dataset}
+                overview={overview}
               />
             )}
 
