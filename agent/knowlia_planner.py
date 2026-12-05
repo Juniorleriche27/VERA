@@ -292,6 +292,18 @@ class KnowliaPlanner:
                 )
             )
 
+        # If the user asked an open-ended interpretation/summary question and Knowlia
+        # returned no tool calls, fall back to deterministic local exploratory planning
+        # so the assistant always replies with verified numbers instead of an empty turn.
+        if not traces:
+            from agent.local_planner import LocalIntentPlanner
+
+            return LocalIntentPlanner().plan(
+                question_text,
+                dataset_context=safe_context,
+                tool_catalog=normalized_catalog,
+            )
+
         return MetaPlanningResult(
             traces=tuple(traces),
             assistant_content=str(plan_obj.get("assistant_content") or ""),

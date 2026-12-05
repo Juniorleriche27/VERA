@@ -207,6 +207,26 @@ export function AssistantTab({
                       </div>
                     )}
 
+                    {/* Fallback when analysis completed without a verified brief */}
+                    {!turn.pending && !turn.error && turn.analysis && !brief && (
+                      <div
+                        role="status"
+                        className="flex items-start gap-3 rounded-2xl border border-amber-200/80 bg-amber-50/80 px-4 py-3.5 text-sm text-amber-900"
+                      >
+                        <AlertCircle
+                          size={17}
+                          className="mt-0.5 shrink-0 text-amber-700"
+                          aria-hidden="true"
+                        />
+                        <span>
+                          Aucune méthode statistique n&apos;a pu être vérifiée pour cette
+                          formulation. Précisez une colonne ou demandez par exemple :
+                          « Résume les performances par catégorie » ou « Analyse la
+                          tendance dans le temps ».
+                        </span>
+                      </div>
+                    )}
+
                     {/* Verified Assistant Answer */}
                     {turn.analysis && brief && (
                       <div className="space-y-4">
