@@ -233,7 +233,14 @@ def _build_studio_summary_and_chart(
         col = bindings.get("value_column", "indicateur")
         min_v = payload.get("minimum", payload.get("min"))
         max_v = payload.get("maximum", payload.get("max"))
-        std_v = payload.get("std_dev", payload.get("std"))
+        std_v = next(
+            (
+                payload[k]
+                for k in ("std_population", "std_sample", "standard_deviation", "std_dev", "std")
+                if payload.get(k) is not None
+            ),
+            None,
+        )
         mean_v = payload.get("mean")
         med_v = payload.get("median")
         headline = f"Statistiques descriptives de « {col} »"
