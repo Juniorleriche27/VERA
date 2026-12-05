@@ -17,6 +17,7 @@ import {
   PlayCircle,
   Plus,
   RotateCcw,
+  Square,
   Terminal,
   Trash2,
 } from "lucide-react";
@@ -297,10 +298,13 @@ export function NotebookTab({ dataset, overview }: NotebookTabProps) {
       const code = overrideCode ?? target?.code ?? "";
       if (!lang || lang === "markdown") return;
 
-      if (!kernelRef.current || kernelState === "loading") {
+      if (!kernelRef.current || kernelState === "loading" || kernelState === "error") {
         await bootstrapKernel();
       }
-      if (!kernelRef.current) return;
+      if (!kernelRef.current) {
+        setKernelState("error");
+        return;
+      }
 
       setKernelState("running");
       setCells((prev) =>
@@ -352,6 +356,13 @@ export function NotebookTab({ dataset, overview }: NotebookTabProps) {
       if (cell.language === "markdown") continue;
       await runSingleCell(cell.id, cell.code, cell.language);
     }
+  }
+
+  function handleInterruptKernel() {
+    kernelRef.current?.dispose();
+    kernelRef.current = null;
+    setCells((prev) => prev.map((c) => ({ ...c, running: false })));
+    void bootstrapKernel();
   }
 
   async function handleResetKernel() {
@@ -516,6 +527,16 @@ export function NotebookTab({ dataset, overview }: NotebookTabProps) {
 
           {/* Primary Actions */}
           <div className="flex flex-wrap items-center gap-2">
+            {kernelState === "running" && (
+              <button
+                type="button"
+                onClick={handleInterruptKernel}
+                className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl bg-red-600 px-3.5 text-xs font-semibold text-white transition hover:bg-red-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-500 motion-reduce:transition-none"
+              >
+                <Square size={13} aria-hidden="true" />
+                <span>Interrompre</span>
+              </button>
+            )}
             <button
               type="button"
               disabled={busyKernel}

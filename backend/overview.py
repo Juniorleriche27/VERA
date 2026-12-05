@@ -30,6 +30,7 @@ _METRIC_PRIORITY = (
     "commandes",
     "orders",
 )
+ROW_COUNT_METRIC = "__row_count__"
 _GROUP_PRIORITY = (
     "canal",
     "channel",
@@ -295,17 +296,46 @@ def _compute_timeseries_and_forecast(
     *,
     time_column: str,
     metric_column: str,
-    horizon: int = 7,
+    granularity: str = "day",
+    horizon: int | None = None,
 ) -> dict[str, Any] | None:
-    sub = frame[[time_column, metric_column]].dropna()
+    is_row_count = metric_column == ROW_COUNT_METRIC
+    if is_row_count:
+        sub = frame[[time_column]].dropna()
+    else:
+        sub = frame[[time_column, metric_column]].dropna()
     if len(sub) < 4:
         return None
-    grouped = sub.groupby(time_column, sort=True)[metric_column].sum()
-    if len(grouped) < 4:
+
+    clean_gran = granularity if granularity in {"day", "week", "month"} else "day"
+    if horizon is None:
+        horizon = 3 if clean_gran == "month" else 4 if clean_gran == "week" else 7
+
+    use_mean = (not is_row_count) and _is_mean_kpi_column(metric_column)
+    if clean_gran == "day":
+        if is_row_count:
+            grouped = sub.groupby(time_column, sort=True).size().astype(float)
+        elif use_mean:
+            grouped = sub.groupby(time_column, sort=True)[metric_column].mean()
+        else:
+            grouped = sub.groupby(time_column, sort=True)[metric_column].sum()
+    else:
+        rule = "W-MON" if clean_gran == "week" else "ME"
+        indexed = sub.set_index(time_column).sort_index()
+        if is_row_count:
+            grouped = indexed.resample(rule).size().astype(float)
+            grouped = grouped[grouped > 0]
+        elif use_mean:
+            grouped = indexed[metric_column].resample(rule).mean().dropna()
+        else:
+            grouped = indexed[metric_column].resample(rule).sum().dropna()
+
+    if len(grouped) < 3:
         return None
 
     timestamps = [pd.Timestamp(t).isoformat() for t in grouped.index]
-    labels = [pd.Timestamp(t).strftime("%Y-%m-%d") for t in grouped.index]
+    date_fmt = "%Y-%m" if clean_gran == "month" else "%Y-%m-%d"
+    labels = [pd.Timestamp(t).strftime(date_fmt) for t in grouped.index]
     values = [float(v) for v in grouped.values]
 
     # 1. Linear trend
@@ -415,7 +445,8 @@ def _compute_timeseries_and_forecast(
 
     return {
         "time_column": time_column,
-        "metric_column": metric_column,
+        "metric_column": "Nombre de lignes" if is_row_count else metric_column,
+        "granularity": clean_gran,
         "period_count": len(values),
         "trend": trend_info,
         "change_point": change_point,
@@ -431,6 +462,30 @@ def _compute_breakdown(
     group_column: str,
     metric_column: str,
 ) -> dict[str, Any] | None:
+    is_row_count = metric_column == ROW_COUNT_METRIC
+    if is_row_count:
+        sub = frame[[group_column]].dropna()
+        if sub.empty:
+            return None
+        counts = sub[group_column].value_counts()
+        total = float(counts.sum()) or 1.0
+        items = [
+            {
+                "group": str(grp),
+                "total": float(cnt),
+                "mean": 1.0,
+                "count": int(cnt),
+                "share_percent": round((float(cnt) / total) * 100.0, 1),
+            }
+            for grp, cnt in counts.head(10).items()
+        ]
+        return {
+            "group_column": group_column,
+            "metric_column": "Nombre de lignes",
+            "items": items,
+            "significance": None,
+        }
+
     sub = frame[[group_column, metric_column]].dropna()
     if sub.empty:
         return None
@@ -520,6 +575,10 @@ def build_dataset_overview(
     metric_column: str | None = None,
     time_column: str | None = None,
     group_column: str | None = None,
+    granularity: str = "day",
+    filters: Mapping[str, Any] | None = None,
+    date_from: str | None = None,
+    date_to: str | None = None,
 ) -> dict[str, Any]:
     """Build the complete 1-click deterministic overview for a dataset."""
     engine = DataAnalysisEngine()
@@ -530,58 +589,7 @@ def build_dataset_overview(
     clean_dim_cols = [c for c in all_dim_cols if not _is_high_cardinality_id(c, row_count)]
     effective_dim_cols = clean_dim_cols if clean_dim_cols else all_dim_cols
 
-    selected_metric = metric_column if metric_column in frame.columns else _pick_column(columns, "measure", _METRIC_PRIORITY)
-    selected_time = time_column if time_column in frame.columns else _pick_column(columns, "time", ("date", "time", "jour"))
-    selected_group = group_column if group_column in frame.columns else _pick_column(effective_dim_cols, "dimension", _GROUP_PRIORITY)
-
-    kpis = _compute_kpis(frame, columns, selected_time, primary_metric=selected_metric)
-    quality = _compute_quality(engine, frame, selected_metric)
-    timeseries = (
-        _compute_timeseries_and_forecast(
-            engine,
-            frame,
-            time_column=selected_time,
-            metric_column=selected_metric,
-        )
-        if selected_time and selected_metric
-        else None
-    )
-    breakdown = (
-        _compute_breakdown(frame, group_column=selected_group, metric_column=selected_metric)
-        if selected_group and selected_metric
-        else None
-    )
-
-    highlights_fr: list[str] = []
-    if timeseries and timeseries.get("trend", {}).get("direction"):
-        direction = timeseries["trend"]["direction"]
-        highlights_fr.append(
-            f"Tendance de « {selected_metric} » : {direction} sur {timeseries['period_count']} périodes."
-        )
-    if timeseries and timeseries.get("change_point"):
-        cp = timeseries["change_point"]
-        highlights_fr.append(f"Rupture de niveau détectée autour du {cp['timestamp']}.")
-    if timeseries and timeseries.get("forecast_meta"):
-        fm = timeseries["forecast_meta"]
-        highlights_fr.append(
-            f"Prévision sur les {fm['horizon']} prochaines périodes : "
-            f"total estimé à {fm['total_predicted']:,.0f}.".replace(",", " ")
-        )
-    if breakdown and breakdown.get("items"):
-        top = breakdown["items"][0]
-        highlights_fr.append(
-            f"Segment n°1 ({selected_group}) : « {top['group']} » représente {top['share_percent']} % du total."
-        )
-    if quality["duplicate_rows"] > 0 or quality["missing_cells"] > 0:
-        dup_label = (
-            f"{quality['duplicate_rows']} doublon(s) sur « {quality['duplicate_column']} »"
-            if quality.get("duplicate_column")
-            else f"{quality['duplicate_rows']} doublon(s)"
-        )
-        highlights_fr.append(
-            f"Santé du fichier : {quality['score']}/100 ({dup_label}, {quality['missing_cells']} valeur(s) manquante(s))."
-        )
-
+    # Collect full-dataset dimension values & time bounds BEFORE filtering so filter controls stay complete
     dimension_values: dict[str, list[str]] = {}
     for col_meta in effective_dim_cols:
         cname = str(col_meta["name"])
@@ -590,11 +598,119 @@ def build_dataset_overview(
             vc = frame[cname].dropna().astype(str).value_counts()
             dimension_values[cname] = [str(k) for k in vc.index[:25]]
 
+    if metric_column == ROW_COUNT_METRIC:
+        selected_metric: str | None = ROW_COUNT_METRIC
+    elif metric_column in frame.columns:
+        selected_metric = metric_column
+    else:
+        selected_metric = _pick_column(columns, "measure", _METRIC_PRIORITY)
+
+    selected_time = time_column if time_column in frame.columns else _pick_column(columns, "time", ("date", "time", "jour"))
+    selected_group = group_column if group_column in frame.columns else _pick_column(effective_dim_cols, "dimension", _GROUP_PRIORITY)
+    clean_gran = granularity if granularity in {"day", "week", "month"} else "day"
+
+    time_bounds: dict[str, str | None] = {"min": None, "max": None}
+    if selected_time and selected_time in frame.columns:
+        valid_ts = pd.to_datetime(frame[selected_time], errors="coerce").dropna()
+        if not valid_ts.empty:
+            time_bounds = {
+                "min": valid_ts.min().strftime("%Y-%m-%d"),
+                "max": valid_ts.max().strftime("%Y-%m-%d"),
+            }
+
+    # Apply business filters & date range cleanly
+    working_frame = frame
+    active_filters: dict[str, str] = {}
+    if filters:
+        for f_col, f_val in filters.items():
+            if f_col in working_frame.columns and f_val is not None and str(f_val).strip() != "":
+                val_str = str(f_val).strip()
+                working_frame = working_frame[working_frame[f_col].astype(str) == val_str]
+                active_filters[str(f_col)] = val_str
+
+    clean_date_from = (date_from or "").strip() or None
+    clean_date_to = (date_to or "").strip() or None
+    if selected_time and selected_time in working_frame.columns and (clean_date_from or clean_date_to):
+        ts_series = pd.to_datetime(working_frame[selected_time], errors="coerce")
+        mask = ts_series.notna()
+        if clean_date_from:
+            try:
+                mask &= ts_series >= pd.Timestamp(clean_date_from)
+            except Exception:
+                clean_date_from = None
+        if clean_date_to:
+            try:
+                mask &= ts_series <= pd.Timestamp(clean_date_to)
+            except Exception:
+                clean_date_to = None
+        working_frame = working_frame[mask]
+
+    metric_for_quality = None if selected_metric == ROW_COUNT_METRIC else selected_metric
+    kpis = _compute_kpis(
+        working_frame,
+        columns,
+        selected_time,
+        primary_metric=metric_for_quality,
+    )
+    quality = _compute_quality(engine, working_frame, metric_for_quality)
+    timeseries = (
+        _compute_timeseries_and_forecast(
+            engine,
+            working_frame,
+            time_column=selected_time,
+            metric_column=selected_metric,
+            granularity=clean_gran,
+        )
+        if selected_time and selected_metric and not working_frame.empty
+        else None
+    )
+    breakdown = (
+        _compute_breakdown(working_frame, group_column=selected_group, metric_column=selected_metric)
+        if selected_group and selected_metric and not working_frame.empty
+        else None
+    )
+
+    metric_label = "Nombre de lignes" if selected_metric == ROW_COUNT_METRIC else selected_metric
+    gran_unit = "mois" if clean_gran == "month" else "semaines" if clean_gran == "week" else "périodes"
+    highlights_fr: list[str] = []
+    if working_frame.empty:
+        highlights_fr.append("Aucune ligne ne correspond aux filtres sélectionnés. Réinitialisez un filtre pour afficher les résultats.")
+    else:
+        if timeseries and timeseries.get("trend", {}).get("direction"):
+            direction = timeseries["trend"]["direction"]
+            highlights_fr.append(
+                f"Tendance de « {metric_label} » : {direction} sur {timeseries['period_count']} {gran_unit}."
+            )
+        if timeseries and timeseries.get("change_point"):
+            cp = timeseries["change_point"]
+            highlights_fr.append(f"Rupture de niveau détectée autour du {cp['timestamp']}.")
+        if timeseries and timeseries.get("forecast_meta"):
+            fm = timeseries["forecast_meta"]
+            highlights_fr.append(
+                f"Prévision sur les {fm['horizon']} prochains {gran_unit} : "
+                f"total estimé à {fm['total_predicted']:,.0f}.".replace(",", " ")
+            )
+        if breakdown and breakdown.get("items"):
+            top = breakdown["items"][0]
+            highlights_fr.append(
+                f"Segment n°1 ({selected_group}) : « {top['group']} » représente {top['share_percent']} % du total."
+            )
+        if quality["duplicate_rows"] > 0 or quality["missing_cells"] > 0:
+            dup_label = (
+                f"{quality['duplicate_rows']} doublon(s) sur « {quality['duplicate_column']} »"
+                if quality.get("duplicate_column")
+                else f"{quality['duplicate_rows']} doublon(s)"
+            )
+            highlights_fr.append(
+                f"Santé du fichier : {quality['score']}/100 ({dup_label}, {quality['missing_cells']} valeur(s) manquante(s))."
+            )
+
     return {
         "selected": {
             "metric_column": selected_metric,
             "time_column": selected_time,
             "group_column": selected_group,
+            "granularity": clean_gran,
         },
         "available_columns": {
             "measures": [c["name"] for c in columns if c.get("role") == "measure"],
@@ -602,6 +718,14 @@ def build_dataset_overview(
             "dimensions": [c["name"] for c in effective_dim_cols],
         },
         "dimension_values": dimension_values,
+        "filter_summary": {
+            "total_rows": int(len(frame)),
+            "filtered_rows": int(len(working_frame)),
+            "active_filters": active_filters,
+            "date_from": clean_date_from,
+            "date_to": clean_date_to,
+            "time_bounds": time_bounds,
+        },
         "kpis": kpis,
         "quality": quality,
         "timeseries": timeseries,
@@ -609,9 +733,9 @@ def build_dataset_overview(
         "highlights_fr": highlights_fr,
         "suggested_questions": _suggested_questions(
             time_col=selected_time,
-            metric_col=selected_metric,
+            metric_col=metric_for_quality,
             group_col=selected_group,
             columns=columns,
         ),
-        "preview": build_dataset_preview(frame),
+        "preview": build_dataset_preview(working_frame),
     }

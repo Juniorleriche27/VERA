@@ -1,7 +1,8 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any, Callable
+import json
+from typing import Any, Callable, Literal
 from uuid import uuid4
 
 from fastapi import FastAPI, File, Form, HTTPException, Query, Request, UploadFile, status
@@ -62,6 +63,10 @@ class GoogleSheetImportRequest(BaseModel):
 
 class SwitchExcelSheetRequest(BaseModel):
     sheet_name: str = Field(min_length=1)
+
+
+class UpdateColumnRolesRequest(BaseModel):
+    roles: dict[str, Literal["measure", "time", "dimension", "ignore"]] = Field(default_factory=dict)
 
 
 class StudioRunRequest(BaseModel):
@@ -546,15 +551,31 @@ def create_app(
         metric_column: str | None = Query(default=None),
         time_column: str | None = Query(default=None),
         group_column: str | None = Query(default=None),
+        granularity: str = Query(default="day"),
+        filters: str | None = Query(default=None),
+        date_from: str | None = Query(default=None),
+        date_to: str | None = Query(default=None),
     ) -> dict[str, Any]:
         ident = identity_verifier.resolve(request, require_auth=False)
         record = _get_dataset_record(dataset_id, owner_id=ident.user_id)
+        parsed_filters: dict[str, Any] | None = None
+        if filters:
+            try:
+                raw_f = json.loads(filters)
+                if isinstance(raw_f, dict):
+                    parsed_filters = raw_f
+            except json.JSONDecodeError:
+                parsed_filters = None
         ov = build_dataset_overview(
             record["frame"],
             record["profile"],
             metric_column=metric_column,
             time_column=time_column,
             group_column=group_column,
+            granularity=granularity,
+            filters=parsed_filters,
+            date_from=date_from,
+            date_to=date_to,
         )
         ov["dataset_meta"] = {
             "source_type": record.get("source_type"),
@@ -563,6 +584,60 @@ def create_app(
             "warnings": record.get("warnings") or [],
         }
         return ov
+
+    @app.post("/v1/datasets/{dataset_id}/columns/roles")
+    def update_column_roles(
+        dataset_id: str,
+        payload: UpdateColumnRolesRequest,
+        request: Request,
+    ) -> dict[str, Any]:
+        ident = identity_verifier.resolve(request, require_auth=True)
+        existing = _get_dataset_record(dataset_id, owner_id=ident.user_id)
+        frame = existing["frame"].copy(deep=True)
+        from backend.ingestion import _try_parse_flexible_dates, _try_parse_numeric_string
+
+        for col_name, target_role in payload.roles.items():
+            if col_name not in frame.columns:
+                continue
+            if target_role == "measure" and not pd.api.types.is_numeric_dtype(frame[col_name]):
+                coerced = frame[col_name].map(_try_parse_numeric_string)
+                if coerced.notna().any():
+                    frame[col_name] = pd.to_numeric(coerced, errors="coerce")
+            elif target_role == "time" and not pd.api.types.is_datetime64_any_dtype(frame[col_name]):
+                parsed = _try_parse_flexible_dates(frame[col_name])
+                if parsed is not None:
+                    frame[col_name] = parsed
+
+        profile = _safe_dataset_profile(frame)
+        for col_meta in profile["columns"]:
+            override = payload.roles.get(col_meta["name"])
+            if override in {"measure", "time", "dimension", "ignore"}:
+                col_meta["role"] = override
+
+        record = store.save_dataset(
+            dataset_id=dataset_id,
+            owner_id=existing["owner_id"],
+            filename=existing["filename"],
+            source_type=existing["source_type"],
+            source_url=existing.get("source_url"),
+            is_demo=bool(existing.get("is_demo", False)),
+            frame=frame,
+            profile=profile,
+            warnings=existing.get("warnings") or (),
+            sheet_name=existing.get("sheet_name"),
+            sheets=existing.get("sheets") or (),
+        )
+        app.state.datasets[dataset_id] = record
+        return {
+            "dataset_id": record["dataset_id"],
+            "filename": record["filename"],
+            "source_type": record["source_type"],
+            "sheet_name": record.get("sheet_name"),
+            "sheets": record.get("sheets") or [],
+            "warnings": record.get("warnings") or [],
+            "profile": record["profile"],
+            "updated_at": record["updated_at"],
+        }
 
     @app.get("/v1/studio/catalog")
     def studio_catalog() -> dict[str, Any]:

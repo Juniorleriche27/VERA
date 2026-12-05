@@ -99,6 +99,10 @@ export function VeraApp() {
         metric_column?: string;
         time_column?: string;
         group_column?: string;
+        granularity?: "day" | "week" | "month";
+        filters?: Record<string, string>;
+        date_from?: string;
+        date_to?: string;
       }
     ) => {
       setOverviewLoading(true);
@@ -255,6 +259,22 @@ export function VeraApp() {
       setImportError(readableError(err));
     } finally {
       setRefreshing(false);
+    }
+  }
+
+  async function handleUpdateColumnRoles(
+    roles: Record<string, "measure" | "time" | "dimension" | "ignore">
+  ) {
+    if (!dataset) return;
+    setOverviewLoading(true);
+    try {
+      const updated = await veraApi.updateColumnRoles(dataset.dataset_id, roles);
+      setDataset(updated);
+      await fetchOverview(updated.dataset_id);
+    } catch (err) {
+      setImportError(readableError(err));
+    } finally {
+      setOverviewLoading(false);
     }
   }
 
@@ -461,6 +481,7 @@ export function VeraApp() {
                   <OverviewTab
                     datasetId={dataset.dataset_id}
                     datasetName={dataset.filename}
+                    profile={dataset.profile}
                     overview={overview}
                     loading={overviewLoading}
                     sheets={dataset.sheets}
@@ -468,6 +489,7 @@ export function VeraApp() {
                     warnings={dataset.warnings}
                     switchingSheet={switchingSheet}
                     onSwitchSheet={(s) => void handleSwitchExcelSheet(s)}
+                    onUpdateColumnRoles={(r) => void handleUpdateColumnRoles(r)}
                     onSelectColumns={(next) =>
                       void fetchOverview(dataset.dataset_id, next)
                     }

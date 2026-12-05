@@ -9,11 +9,14 @@ import {
   ChevronRight,
   Database,
   FileSpreadsheet,
+  Filter,
   Info,
   Loader2,
   Maximize2,
+  RotateCcw,
   Search,
   ShieldCheck,
+  SlidersHorizontal,
   TrendingDown,
   TrendingUp,
   X,
@@ -40,9 +43,27 @@ import {
 import type {
   DatasetOverviewResponse,
   DatasetPreview,
+  DatasetProfile,
   ExcelSheetMeta,
   KpiCardData,
 } from "@/types/vera";
+
+const ROW_COUNT_METRIC = "__row_count__";
+const FILTER_DIM_PRIORITY = [
+  "statut",
+  "status",
+  "pays",
+  "country",
+  "segment",
+  "canal",
+  "channel",
+  "categorie",
+  "catégorie",
+  "category",
+  "mode_paiement",
+  "region",
+  "région",
+];
 
 function formatKpiPrimary(kpi: KpiCardData): string {
   const isMean = kpi.primary_agg === "mean";
@@ -68,6 +89,7 @@ function formatKpiPrimary(kpi: KpiCardData): string {
 interface OverviewTabProps {
   datasetId?: string;
   datasetName?: string;
+  profile?: DatasetProfile;
   overview: DatasetOverviewResponse;
   loading: boolean;
   sheets?: ExcelSheetMeta[];
@@ -75,10 +97,17 @@ interface OverviewTabProps {
   warnings?: string[];
   switchingSheet?: boolean;
   onSwitchSheet?: (sheetName: string) => void;
+  onUpdateColumnRoles?: (
+    roles: Record<string, "measure" | "time" | "dimension" | "ignore">
+  ) => void;
   onSelectColumns: (next: {
     metric_column?: string;
     time_column?: string;
     group_column?: string;
+    granularity?: "day" | "week" | "month";
+    filters?: Record<string, string>;
+    date_from?: string;
+    date_to?: string;
   }) => void;
   onAskSuggested: (question: string) => void;
 }
@@ -88,6 +117,7 @@ const FULLSCREEN_PAGE_SIZE = 100;
 export function OverviewTab({
   datasetId,
   datasetName,
+  profile,
   overview,
   loading,
   sheets,
@@ -95,6 +125,7 @@ export function OverviewTab({
   warnings,
   switchingSheet = false,
   onSwitchSheet,
+  onUpdateColumnRoles,
   onSelectColumns,
   onAskSuggested,
 }: OverviewTabProps) {
@@ -114,6 +145,84 @@ export function OverviewTab({
   const [fsOffset, setFsOffset] = useState(0);
   const [fsLoading, setFsLoading] = useState(false);
   const [fsQuery, setFsQuery] = useState("");
+  const [showFilters, setShowFilters] = useState(false);
+  const [showColumnManager, setShowColumnManager] = useState(false);
+  const [draftRoles, setDraftRoles] = useState<
+    Record<string, "measure" | "time" | "dimension" | "ignore">
+  >({});
+
+  const currentGranularity = (
+    selected.granularity === "week" || selected.granularity === "month"
+      ? selected.granularity
+      : "day"
+  ) as "day" | "week" | "month";
+
+  const activeFilters = useMemo(
+    () => overview.filter_summary?.active_filters || {},
+    [overview.filter_summary?.active_filters]
+  );
+  const currentDateFrom = overview.filter_summary?.date_from || "";
+  const currentDateTo = overview.filter_summary?.date_to || "";
+  const hasActiveFilters =
+    Object.keys(activeFilters).length > 0 ||
+    Boolean(currentDateFrom) ||
+    Boolean(currentDateTo);
+
+  const filterDimensions = useMemo(() => {
+    const dims = Object.keys(overview.dimension_values || {});
+    return [...dims]
+      .sort((a, b) => {
+        const idxA = FILTER_DIM_PRIORITY.findIndex((h) =>
+          a.toLowerCase().includes(h)
+        );
+        const idxB = FILTER_DIM_PRIORITY.findIndex((h) =>
+          b.toLowerCase().includes(h)
+        );
+        const scoreA = idxA === -1 ? 99 : idxA;
+        const scoreB = idxB === -1 ? 99 : idxB;
+        return scoreA - scoreB;
+      })
+      .slice(0, 3);
+  }, [overview.dimension_values]);
+
+  function emitOverviewChange(overrides: {
+    metric_column?: string;
+    time_column?: string;
+    group_column?: string;
+    granularity?: "day" | "week" | "month";
+    filters?: Record<string, string>;
+    date_from?: string;
+    date_to?: string;
+  }) {
+    onSelectColumns({
+      metric_column: overrides.metric_column ?? selected.metric_column ?? undefined,
+      time_column: overrides.time_column ?? selected.time_column ?? undefined,
+      group_column: overrides.group_column ?? selected.group_column ?? undefined,
+      granularity: overrides.granularity ?? currentGranularity,
+      filters: overrides.filters ?? activeFilters,
+      date_from:
+        overrides.date_from !== undefined
+          ? overrides.date_from || undefined
+          : currentDateFrom || undefined,
+      date_to:
+        overrides.date_to !== undefined
+          ? overrides.date_to || undefined
+          : currentDateTo || undefined,
+    });
+  }
+
+  function openColumnManager() {
+    const initial: Record<string, "measure" | "time" | "dimension" | "ignore"> = {};
+    for (const col of profile?.columns || []) {
+      const r = col.role;
+      initial[col.name] =
+        r === "measure" || r === "time" || r === "dimension" || r === "ignore"
+          ? r
+          : "dimension";
+    }
+    setDraftRoles(initial);
+    setShowColumnManager(true);
+  }
 
   const loadFullscreenPage = useCallback(
     async (nextOffset: number) => {
@@ -347,13 +456,13 @@ export function OverviewTab({
         </section>
       )}
 
-      {/* Column Controls Bar */}
+      {/* Column Controls & Business Filters Bar */}
       <section
-        aria-label="Réglages des colonnes analysées"
-        className="card no-print flex flex-wrap items-end gap-4 p-4"
+        aria-label="Réglages des colonnes et filtres"
+        className="card no-print space-y-4 p-4"
       >
-        {available_columns.measures.length > 0 && (
-          <div className="min-w-[170px] flex-1">
+        <div className="flex flex-wrap items-end gap-4">
+          <div className="min-w-[180px] flex-1">
             <label
               htmlFor="ov-metric"
               className="block text-[11px] font-semibold uppercase tracking-wider text-slate-600"
@@ -365,11 +474,7 @@ export function OverviewTab({
               value={selected.metric_column || ""}
               disabled={loading}
               onChange={(e) =>
-                onSelectColumns({
-                  metric_column: e.target.value,
-                  time_column: selected.time_column || undefined,
-                  group_column: selected.group_column || undefined,
-                })
+                emitOverviewChange({ metric_column: e.target.value })
               }
               className="mt-1 min-h-[44px] w-full rounded-xl border border-slate-200 bg-white px-3 text-sm font-medium text-slate-900"
             >
@@ -378,67 +483,209 @@ export function OverviewTab({
                   {col}
                 </option>
               ))}
+              <option value={ROW_COUNT_METRIC}>
+                Nombre de lignes / commandes
+              </option>
             </select>
           </div>
-        )}
 
-        {available_columns.times.length > 0 && (
-          <div className="min-w-[150px] flex-1">
-            <label
-              htmlFor="ov-time"
-              className="block text-[11px] font-semibold uppercase tracking-wider text-slate-600"
-            >
-              Colonne de date
-            </label>
-            <select
-              id="ov-time"
-              value={selected.time_column || ""}
-              disabled={loading}
-              onChange={(e) =>
-                onSelectColumns({
-                  metric_column: selected.metric_column || undefined,
-                  time_column: e.target.value,
-                  group_column: selected.group_column || undefined,
-                })
-              }
-              className="mt-1 min-h-[44px] w-full rounded-xl border border-slate-200 bg-white px-3 text-sm font-medium text-slate-900"
-            >
-              {available_columns.times.map((col) => (
-                <option key={col} value={col}>
-                  {col}
-                </option>
-              ))}
-            </select>
+          {available_columns.times.length > 0 && (
+            <div className="min-w-[150px] flex-1">
+              <label
+                htmlFor="ov-time"
+                className="block text-[11px] font-semibold uppercase tracking-wider text-slate-600"
+              >
+                Colonne de date
+              </label>
+              <select
+                id="ov-time"
+                value={selected.time_column || ""}
+                disabled={loading}
+                onChange={(e) =>
+                  emitOverviewChange({ time_column: e.target.value })
+                }
+                className="mt-1 min-h-[44px] w-full rounded-xl border border-slate-200 bg-white px-3 text-sm font-medium text-slate-900"
+              >
+                {available_columns.times.map((col) => (
+                  <option key={col} value={col}>
+                    {col}
+                  </option>
+                ))}
+              </select>
+            </div>
+          )}
+
+          {available_columns.dimensions.length > 0 && (
+            <div className="min-w-[150px] flex-1">
+              <label
+                htmlFor="ov-group"
+                className="block text-[11px] font-semibold uppercase tracking-wider text-slate-600"
+              >
+                Segment / Catégorie
+              </label>
+              <select
+                id="ov-group"
+                value={selected.group_column || ""}
+                disabled={loading}
+                onChange={(e) =>
+                  emitOverviewChange({ group_column: e.target.value })
+                }
+                className="mt-1 min-h-[44px] w-full rounded-xl border border-slate-200 bg-white px-3 text-sm font-medium text-slate-900"
+              >
+                {available_columns.dimensions.map((col) => (
+                  <option key={col} value={col}>
+                    {col}
+                  </option>
+                ))}
+              </select>
+            </div>
+          )}
+
+          <div className="flex items-center gap-2">
+            {(filterDimensions.length > 0 || available_columns.times.length > 0) && (
+              <button
+                type="button"
+                onClick={() => setShowFilters((v) => !v)}
+                aria-expanded={showFilters || hasActiveFilters}
+                className={`inline-flex min-h-[44px] items-center gap-1.5 rounded-xl border px-3.5 text-xs font-semibold transition motion-reduce:transition-none ${
+                  hasActiveFilters
+                    ? "border-[#1D4ED8] bg-blue-50 text-[#1D4ED8]"
+                    : showFilters
+                      ? "border-slate-300 bg-slate-100 text-slate-900"
+                      : "border-slate-200 bg-white text-slate-700 hover:border-blue-300 hover:text-[#1D4ED8]"
+                }`}
+              >
+                <Filter size={14} aria-hidden="true" />
+                <span>Filtres</span>
+                {hasActiveFilters && (
+                  <span className="rounded-full bg-[#1D4ED8] px-1.5 py-0.5 text-[10px] font-bold text-white">
+                    {Object.keys(activeFilters).length +
+                      (currentDateFrom || currentDateTo ? 1 : 0)}
+                  </span>
+                )}
+              </button>
+            )}
+
+            {profile && onUpdateColumnRoles && (
+              <button
+                type="button"
+                onClick={openColumnManager}
+                className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3.5 text-xs font-semibold text-slate-700 transition hover:border-blue-300 hover:text-[#1D4ED8] motion-reduce:transition-none"
+              >
+                <SlidersHorizontal size={14} aria-hidden="true" />
+                <span>Colonnes</span>
+              </button>
+            )}
           </div>
-        )}
+        </div>
 
-        {available_columns.dimensions.length > 0 && (
-          <div className="min-w-[150px] flex-1">
-            <label
-              htmlFor="ov-group"
-              className="block text-[11px] font-semibold uppercase tracking-wider text-slate-600"
-            >
-              Segment / Catégorie
-            </label>
-            <select
-              id="ov-group"
-              value={selected.group_column || ""}
-              disabled={loading}
-              onChange={(e) =>
-                onSelectColumns({
-                  metric_column: selected.metric_column || undefined,
-                  time_column: selected.time_column || undefined,
-                  group_column: e.target.value,
-                })
-              }
-              className="mt-1 min-h-[44px] w-full rounded-xl border border-slate-200 bg-white px-3 text-sm font-medium text-slate-900"
-            >
-              {available_columns.dimensions.map((col) => (
-                <option key={col} value={col}>
-                  {col}
-                </option>
+        {/* Business Filters Panel */}
+        {(showFilters || hasActiveFilters) && (
+          <div className="border-t border-slate-100 pt-3.5">
+            <div className="flex flex-wrap items-end gap-3">
+              {filterDimensions.map((dim) => (
+                <div key={dim} className="min-w-[140px] flex-1">
+                  <label
+                    htmlFor={`flt-${dim}`}
+                    className="block text-[11px] font-semibold text-slate-600"
+                  >
+                    {dim}
+                  </label>
+                  <select
+                    id={`flt-${dim}`}
+                    value={activeFilters[dim] || ""}
+                    disabled={loading}
+                    onChange={(e) => {
+                      const next = { ...activeFilters };
+                      if (e.target.value) {
+                        next[dim] = e.target.value;
+                      } else {
+                        delete next[dim];
+                      }
+                      emitOverviewChange({ filters: next });
+                    }}
+                    className="mt-1 min-h-[44px] w-full rounded-xl border border-slate-200 bg-slate-50/60 px-3 text-xs font-medium text-slate-900 focus:border-[#1D4ED8] focus:bg-white"
+                  >
+                    <option value="">Tous</option>
+                    {(overview.dimension_values?.[dim] || []).map((val) => (
+                      <option key={val} value={val}>
+                        {val}
+                      </option>
+                    ))}
+                  </select>
+                </div>
               ))}
-            </select>
+
+              {available_columns.times.length > 0 && (
+                <>
+                  <div className="min-w-[140px]">
+                    <label
+                      htmlFor="flt-date-from"
+                      className="block text-[11px] font-semibold text-slate-600"
+                    >
+                      Du
+                    </label>
+                    <input
+                      id="flt-date-from"
+                      type="date"
+                      value={currentDateFrom}
+                      min={overview.filter_summary?.time_bounds?.min || undefined}
+                      max={overview.filter_summary?.time_bounds?.max || undefined}
+                      disabled={loading}
+                      onChange={(e) =>
+                        emitOverviewChange({ date_from: e.target.value })
+                      }
+                      className="mt-1 min-h-[44px] rounded-xl border border-slate-200 bg-slate-50/60 px-3 text-xs font-medium text-slate-900 focus:border-[#1D4ED8] focus:bg-white"
+                    />
+                  </div>
+                  <div className="min-w-[140px]">
+                    <label
+                      htmlFor="flt-date-to"
+                      className="block text-[11px] font-semibold text-slate-600"
+                    >
+                      Au
+                    </label>
+                    <input
+                      id="flt-date-to"
+                      type="date"
+                      value={currentDateTo}
+                      min={overview.filter_summary?.time_bounds?.min || undefined}
+                      max={overview.filter_summary?.time_bounds?.max || undefined}
+                      disabled={loading}
+                      onChange={(e) =>
+                        emitOverviewChange({ date_to: e.target.value })
+                      }
+                      className="mt-1 min-h-[44px] rounded-xl border border-slate-200 bg-slate-50/60 px-3 text-xs font-medium text-slate-900 focus:border-[#1D4ED8] focus:bg-white"
+                    />
+                  </div>
+                </>
+              )}
+
+              {hasActiveFilters && (
+                <button
+                  type="button"
+                  disabled={loading}
+                  onClick={() =>
+                    emitOverviewChange({ filters: {}, date_from: "", date_to: "" })
+                  }
+                  className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3.5 text-xs font-semibold text-slate-700 transition hover:border-red-300 hover:bg-red-50 hover:text-red-700 motion-reduce:transition-none"
+                >
+                  <RotateCcw size={13} aria-hidden="true" />
+                  <span>Réinitialiser</span>
+                </button>
+              )}
+            </div>
+
+            {hasActiveFilters && overview.filter_summary && (
+              <p className="mt-2.5 text-xs font-medium text-[#1D4ED8]">
+                Périmètre filtré :{" "}
+                <strong>
+                  {overview.filter_summary.filtered_rows.toLocaleString("fr-FR")}
+                </strong>{" "}
+                lignes sur{" "}
+                {overview.filter_summary.total_rows.toLocaleString("fr-FR")}.
+              </p>
+            )}
           </div>
         )}
       </section>
@@ -560,12 +807,43 @@ export function OverviewTab({
                 .
               </p>
             </div>
-            {timeseries.change_point && (
-              <span className="inline-flex items-center gap-1.5 rounded-full border border-amber-200/80 bg-amber-50 px-3 py-1 text-xs font-semibold text-amber-800">
-                <AlertTriangle size={13} aria-hidden="true" />
-                Rupture autour du {timeseries.change_point.timestamp}
-              </span>
-            )}
+            <div className="flex flex-wrap items-center gap-2">
+              <div
+                role="tablist"
+                aria-label="Granularité temporelle"
+                className="no-print inline-flex rounded-xl border border-slate-200 bg-slate-50 p-0.5 text-xs font-semibold"
+              >
+                {(
+                  [
+                    { key: "day", label: "Jour" },
+                    { key: "week", label: "Semaine" },
+                    { key: "month", label: "Mois" },
+                  ] as const
+                ).map((g) => (
+                  <button
+                    key={g.key}
+                    type="button"
+                    role="tab"
+                    disabled={loading}
+                    aria-selected={currentGranularity === g.key}
+                    onClick={() => emitOverviewChange({ granularity: g.key })}
+                    className={`min-h-[36px] rounded-lg px-3 transition motion-reduce:transition-none ${
+                      currentGranularity === g.key
+                        ? "bg-white text-[#1D4ED8] shadow-2xs"
+                        : "text-slate-600 hover:text-slate-900"
+                    }`}
+                  >
+                    {g.label}
+                  </button>
+                ))}
+              </div>
+              {timeseries.change_point && (
+                <span className="inline-flex items-center gap-1.5 rounded-full border border-amber-200/80 bg-amber-50 px-3 py-1 text-xs font-semibold text-amber-800">
+                  <AlertTriangle size={13} aria-hidden="true" />
+                  Rupture autour du {timeseries.change_point.timestamp}
+                </span>
+              )}
+            </div>
           </div>
 
           <div className="h-[310px] w-full">
@@ -891,6 +1169,97 @@ export function OverviewTab({
           </table>
         </div>
       </section>
+
+      {/* Column Roles Manager Modal */}
+      {showColumnManager && profile && onUpdateColumnRoles && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Gestion manuelle des types de colonnes"
+          className="no-print fixed inset-0 z-50 flex items-center justify-center bg-slate-900/35 p-4 backdrop-blur-[1px]"
+        >
+          <div className="flex max-h-[85vh] w-full max-w-2xl flex-col overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-xl">
+            <div className="flex items-center justify-between border-b border-slate-100 px-5 py-4">
+              <div>
+                <h2 className="text-base font-bold text-slate-950">
+                  Gestion manuelle des colonnes ({profile.columns.length})
+                </h2>
+                <p className="mt-0.5 text-xs text-slate-500">
+                  Reclassez une colonne en mesure, date, catégorie ou ignorez-la de la Vue d&apos;ensemble.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowColumnManager(false)}
+                aria-label="Fermer la gestion des colonnes"
+                className="flex size-11 items-center justify-center rounded-xl text-slate-500 hover:bg-slate-100 hover:text-slate-900"
+              >
+                <X size={18} aria-hidden="true" />
+              </button>
+            </div>
+
+            <div className="min-h-0 flex-1 overflow-y-auto divide-y divide-slate-100 px-5 py-2">
+              {profile.columns.map((col) => (
+                <div
+                  key={col.name}
+                  className="flex flex-wrap items-center justify-between gap-3 py-3"
+                >
+                  <div className="min-w-0">
+                    <p className="truncate text-sm font-semibold text-slate-900">
+                      {col.name}
+                    </p>
+                    <p className="text-[11px] text-slate-500">
+                      Type brut : <code className="font-mono-code">{col.dtype}</code> ·{" "}
+                      {col.unique_count.toLocaleString("fr-FR")} valeurs uniques
+                    </p>
+                  </div>
+                  <select
+                    aria-label={`Rôle de la colonne ${col.name}`}
+                    value={draftRoles[col.name] || col.role}
+                    onChange={(e) =>
+                      setDraftRoles((prev) => ({
+                        ...prev,
+                        [col.name]: e.target.value as
+                          | "measure"
+                          | "time"
+                          | "dimension"
+                          | "ignore",
+                      }))
+                    }
+                    className="min-h-[44px] rounded-xl border border-slate-200 bg-slate-50/70 px-3 text-xs font-semibold text-slate-900 focus:border-[#1D4ED8] focus:bg-white"
+                  >
+                    <option value="measure">Mesure numérique</option>
+                    <option value="time">Date / Temps</option>
+                    <option value="dimension">Catégorie / Dimension</option>
+                    <option value="ignore">Ignorer</option>
+                  </select>
+                </div>
+              ))}
+            </div>
+
+            <div className="flex items-center justify-end gap-2.5 border-t border-slate-100 bg-slate-50/60 px-5 py-3.5">
+              <button
+                type="button"
+                onClick={() => setShowColumnManager(false)}
+                className="min-h-[44px] rounded-xl border border-slate-200 bg-white px-4 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+              >
+                Annuler
+              </button>
+              <button
+                type="button"
+                disabled={loading}
+                onClick={() => {
+                  onUpdateColumnRoles(draftRoles);
+                  setShowColumnManager(false);
+                }}
+                className="min-h-[44px] rounded-xl bg-[#1D4ED8] px-4 text-xs font-semibold text-white hover:bg-[#1E40AF] disabled:opacity-50"
+              >
+                Appliquer
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Fullscreen Preview Dialog */}
       {previewFullscreen && (

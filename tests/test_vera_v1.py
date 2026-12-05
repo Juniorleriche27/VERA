@@ -435,3 +435,39 @@ def test_multisheet_excel_skips_merged_summary_dashboard_and_allows_sheet_switch
     assert "Catégorie,Nb Commandes,CA Net" in csv_resp.text
 
 
+def test_overview_granularity_filters_row_count_and_manual_column_roles():
+    client = _make_client()
+    loaded = client.post("/v1/demos/whatsapp_tiktok/load")
+    assert loaded.status_code == 201
+    did = loaded.json()["dataset_id"]
+
+    # 1. Monthly / weekly granularity + categorical filter
+    ov_filtered = client.get(
+        f"/v1/datasets/{did}/overview",
+        params={
+            "granularity": "week",
+            "filters": json.dumps({"canal": "WhatsApp"}),
+            "metric_column": "__row_count__",
+        },
+    )
+    assert ov_filtered.status_code == 200, ov_filtered.text
+    body = ov_filtered.json()
+    assert body["selected"]["granularity"] == "week"
+    assert body["selected"]["metric_column"] == "__row_count__"
+    assert body["filter_summary"]["filtered_rows"] < body["filter_summary"]["total_rows"]
+    assert body["filter_summary"]["active_filters"] == {"canal": "WhatsApp"}
+    assert body["timeseries"]["granularity"] == "week"
+    assert body["breakdown"]["metric_column"] == "Nombre de lignes"
+
+    # 2. Manual column role reclassification
+    reclass = client.post(
+        f"/v1/datasets/{did}/columns/roles",
+        json={"roles": {"cout_fcfa": "ignore"}},
+    )
+    assert reclass.status_code == 200, reclass.text
+    roles_after = {c["name"]: c["role"] for c in reclass.json()["profile"]["columns"]}
+    assert roles_after["cout_fcfa"] == "ignore"
+    ov_after = client.get(f"/v1/datasets/{did}/overview").json()
+    assert "cout_fcfa" not in ov_after["available_columns"]["measures"]
+
+

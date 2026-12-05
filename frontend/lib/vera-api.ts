@@ -166,17 +166,44 @@ export const veraApi = {
 
   getOverview: (
     datasetId: string,
-    opts?: { metric_column?: string; time_column?: string; group_column?: string }
+    opts?: {
+      metric_column?: string;
+      time_column?: string;
+      group_column?: string;
+      granularity?: "day" | "week" | "month";
+      filters?: Record<string, string>;
+      date_from?: string;
+      date_to?: string;
+    }
   ) => {
     const params = new URLSearchParams();
     if (opts?.metric_column) params.set("metric_column", opts.metric_column);
     if (opts?.time_column) params.set("time_column", opts.time_column);
     if (opts?.group_column) params.set("group_column", opts.group_column);
+    if (opts?.granularity) params.set("granularity", opts.granularity);
+    if (opts?.filters && Object.keys(opts.filters).length > 0) {
+      params.set("filters", JSON.stringify(opts.filters));
+    }
+    if (opts?.date_from) params.set("date_from", opts.date_from);
+    if (opts?.date_to) params.set("date_to", opts.date_to);
     const qs = params.toString() ? `?${params.toString()}` : "";
     return requestJson<DatasetOverviewResponse>(
       `/v1/datasets/${encodeURIComponent(datasetId)}/overview${qs}`
     );
   },
+
+  updateColumnRoles: (
+    datasetId: string,
+    roles: Record<string, "measure" | "time" | "dimension" | "ignore">
+  ) =>
+    requestJson<DatasetUploadResponse>(
+      `/v1/datasets/${encodeURIComponent(datasetId)}/columns/roles`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ roles }),
+      }
+    ),
 
   getStudioCatalog: () => requestJson<StudioCatalogResponse>("/v1/studio/catalog"),
 

@@ -25,6 +25,7 @@ export interface KernelDatasetInfo {
 type PendingResolver = {
   resolve: (value: unknown) => void;
   reject: (err: Error) => void;
+  timer: number;
 };
 
 export class PyodideKernelClient {
@@ -56,6 +57,7 @@ export class PyodideKernelClient {
         if (typeof data.id === "number") {
           const entry = this.pending.get(data.id);
           if (!entry) return;
+          window.clearTimeout(entry.timer);
           this.pending.delete(data.id);
           if (data.ok) {
             entry.resolve(data.result);
@@ -65,8 +67,18 @@ export class PyodideKernelClient {
         }
       };
       this.worker.onerror = (err) => {
-        const message = err.message || "Le noyau Python a rencontré une erreur.";
+        const message =
+          err.message ||
+          "Le noyau Python a rencontré une erreur réseau ou mémoire. Cliquez sur Réinitialiser pour relancer.";
+        const dead = this.worker;
+        this.worker = null;
+        try {
+          dead?.terminate();
+        } catch {
+          // ignore
+        }
         for (const [, entry] of this.pending) {
+          window.clearTimeout(entry.timer);
           entry.reject(new Error(message));
         }
         this.pending.clear();
@@ -75,35 +87,45 @@ export class PyodideKernelClient {
     return this.worker;
   }
 
-  private call<T>(type: string, payload?: unknown): Promise<T> {
+  private call<T>(type: string, payload?: unknown, timeoutMs = 60_000): Promise<T> {
     const worker = this.ensureWorker();
     const id = this.nextId++;
     return new Promise<T>((resolve, reject) => {
+      const timer = window.setTimeout(() => {
+        this.pending.delete(id);
+        this.dispose();
+        reject(
+          new Error(
+            "Temps d'exécution dépassé (délai expiré). Le noyau a été arrêté pour éviter un blocage."
+          )
+        );
+      }, timeoutMs);
       this.pending.set(id, {
         resolve: resolve as (v: unknown) => void,
         reject,
+        timer,
       });
       worker.postMessage({ id, type, payload });
     });
   }
 
   init(): Promise<{ ready: boolean }> {
-    return this.call<{ ready: boolean }>("init");
+    return this.call<{ ready: boolean }>("init", undefined, 120_000);
   }
 
   loadCsv(csvText: string, timeColumns: string[]): Promise<KernelDatasetInfo> {
-    return this.call<KernelDatasetInfo>("load_csv", { csvText, timeColumns });
+    return this.call<KernelDatasetInfo>("load_csv", { csvText, timeColumns }, 60_000);
   }
 
   runCell(
     language: "python" | "sql",
     code: string
   ): Promise<NotebookExecutionResult> {
-    return this.call<NotebookExecutionResult>("run", { language, code });
+    return this.call<NotebookExecutionResult>("run", { language, code }, 60_000);
   }
 
   reset(): Promise<{ reset: boolean }> {
-    return this.call<{ reset: boolean }>("reset");
+    return this.call<{ reset: boolean }>("reset", undefined, 30_000);
   }
 
   dispose(): void {
@@ -112,6 +134,7 @@ export class PyodideKernelClient {
       this.worker = null;
     }
     for (const [, entry] of this.pending) {
+      window.clearTimeout(entry.timer);
       entry.reject(new Error("Noyau arrêté."));
     }
     this.pending.clear();

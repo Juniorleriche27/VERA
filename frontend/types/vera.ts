@@ -165,6 +165,7 @@ export interface DatasetOverviewResponse {
     metric_column: string | null;
     time_column: string | null;
     group_column: string | null;
+    granularity?: "day" | "week" | "month" | string;
   };
   available_columns: {
     measures: string[];
@@ -172,6 +173,14 @@ export interface DatasetOverviewResponse {
     dimensions: string[];
   };
   dimension_values?: Record<string, string[]>;
+  filter_summary?: {
+    total_rows: number;
+    filtered_rows: number;
+    active_filters: Record<string, string>;
+    date_from: string | null;
+    date_to: string | null;
+    time_bounds?: { min: string | null; max: string | null };
+  };
   dataset_meta?: {
     source_type?: string;
     sheet_name?: string | null;
