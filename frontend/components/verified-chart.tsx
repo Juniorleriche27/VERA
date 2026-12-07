@@ -73,6 +73,27 @@ function localizeLabelFr(label: string): string {
   return map[label] || label;
 }
 
+function localizeFooterFr(footer: string): string {
+  const toolMap: Record<string, string> = {
+    one_way_anova: "ANOVA à un facteur",
+    kruskal_wallis_test: "Test de Kruskal-Wallis",
+    mann_whitney_u_test: "Test de Mann-Whitney",
+    linear_trend_analysis: "Tendance linéaire",
+    mean_shift_change_point: "Rupture de moyenne",
+    variance_shift_change_point: "Changement de variabilité",
+    bayesian_structural_causal_impact: "Impact causal bayésien",
+    rolling_mad_anomalies: "Anomalies temporelles (MAD)",
+    descriptive_statistics: "Statistiques descriptives",
+    pearson_correlation: "Corrélation de Pearson",
+    spearman_correlation: "Corrélation de Spearman",
+  };
+  let localized = footer.replace(/^Verified evidence\b/i, "Preuve vérifiée");
+  for (const [key, label] of Object.entries(toolMap)) {
+    localized = localized.replace(new RegExp(`\\b${key}\\b`, "g"), label);
+  }
+  return localized;
+}
+
 export function VerifiedChart({ spec }: { spec: VisualizationSpec }) {
   const band = spec.bands?.[0];
   const visibleSeries = spec.series.filter(
@@ -218,7 +239,7 @@ export function VerifiedChart({ spec }: { spec: VisualizationSpec }) {
       </div>
 
       <p className="mt-3 border-t border-slate-100 pt-2.5 font-mono-code text-[11px] text-slate-500">
-        {spec.meta.footer}
+        {localizeFooterFr(spec.meta.footer)}
       </p>
     </article>
   );

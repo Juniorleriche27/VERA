@@ -411,14 +411,21 @@ def build_deterministic_french_brief(brief_dict: Mapping[str, Any]) -> dict[str,
             if isinstance(p, (int, float)) and p < 0.05:
                 headlines.append("Écarts réels et confirmés entre vos segments")
                 if len(ranked) >= 2:
+                    ratio_txt = ""
+                    if ranked[-1][1] > 0 and ranked[0][1] > 0:
+                        ratio = ranked[0][1] / ranked[-1][1]
+                        if ratio >= 1.2:
+                            ratio_txt = f" (soit {_fmt_fr(ratio)}× plus élevé)"
                     findings_fr.append(
-                        f"Les différences entre groupes sont statistiquement confirmées : "
+                        f"Les écarts entre groupes sont bien réels et ne relèvent pas du hasard : "
                         f"« {ranked[0][0]} » est en tête ({stat_label} : {_fmt_fr(ranked[0][1])}) "
-                        f"contre « {ranked[-1][0]} » en bas ({stat_label} : {_fmt_fr(ranked[-1][1])})."
+                        f"contre « {ranked[-1][0]} » en bas ({stat_label} : {_fmt_fr(ranked[-1][1])}){ratio_txt}."
                     )
-                actions_fr.append("Concentrez vos efforts sur les segments les plus performants et auditez le segment le plus faible.")
+                actions_fr.append(
+                    "Comparez les marges et volumes des segments en tête face aux segments faibles pour décider où concentrer vos efforts."
+                )
             else:
-                headlines.append("Pas d'écart statistiquement significatif entre groupes")
+                headlines.append("Pas d'écart confirmé entre les groupes")
                 findings_fr.append("Les différences observées entre groupes peuvent encore relever de fluctuations normales.")
 
         elif tool == "mann_whitney_u_test":
@@ -504,6 +511,28 @@ def build_deterministic_french_brief(brief_dict: Mapping[str, Any]) -> dict[str,
     }
 
 
+def _sanitize_french_narration(text: str, *, allow_euro: bool) -> str:
+    """Clean minor statistical/editorial slips without altering verified numbers."""
+    cleaned = str(text or "").strip()
+    if not cleaned:
+        return cleaned
+    # Never display "p = 0" or "p=0" (statistically imprecise floating-point underflow).
+    cleaned = re.sub(r"\bp\s*=\s*0(?:\.0+|,0+)?\b", "p < 0,0001", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(
+        r"(p-value[^.,;]*?\best\s+)0(?:\.0+|,0+)?\b",
+        r"\1inférieure à 0,0001",
+        cleaned,
+        flags=re.IGNORECASE,
+    )
+    # French grammatical gender for "statistique"
+    cleaned = re.sub(r"\bLe statistique\b", "La statistique", cleaned)
+    cleaned = re.sub(r"\ble statistique\b", "la statistique", cleaned)
+    # Strip hallucinated euro symbol if no euro currency was present in source data/question.
+    if not allow_euro:
+        cleaned = re.sub(r"(\d)\s*€", r"\1", cleaned)
+    return cleaned
+
+
 class KnowliaNarrator:
     """Optional Knowlia-powered French business narrator with deterministic fallback."""
 
@@ -523,36 +552,60 @@ class KnowliaNarrator:
             "next_action": brief_dict.get("next_action"),
             "tools_used": brief_dict.get("tools_used", []),
         }
+        source_blob = json.dumps(compact_payload, ensure_ascii=False)
+        allow_euro = ("€" in source_blob) or ("eur" in question.lower()) or ("euro" in question.lower())
         system_prompt = (
-            "Tu es un conseiller en performance d'entreprise et data analyst pédagogue. "
+            "Tu es un conseiller métier et data analyst extrêmement pédagogue. "
             "On te donne uniquement des résultats DÉJÀ CALCULÉS ET VÉRIFIÉS par VERA. "
-            "Ton rôle : les traduire en français clair, simple, concret et utile pour un entrepreneur, "
-            "un vendeur WhatsApp/TikTok ou un apprenant en data analyse.\n"
+            "Ton rôle : répondre en français simple, limpide et actionnable pour une personne QUI N'EST PAS DU DOMAINE "
+            "(dirigeant, commerçant, manager, étudiant), tout en restant 100 % fidèle aux chiffres vérifiés.\n"
             "RÈGLES STRICTES :\n"
-            "1. N'invente AUCUN chiffre qui n'est pas dans les données fournies.\n"
-            "2. Évite le jargon statistique lourd (pas de 'p-value', 'eta-squared', 'counterfactual' sans explication simple).\n"
-            "3. Réponds UNIQUEMENT par un objet JSON valide :\n"
-            '{"headline_fr": "Titre court et clair", "summary_fr": "Résumé en 2 phrases simples", '
-            '"findings_fr": ["Point clé 1", "Point clé 2"], '
-            '"actions_fr": ["Action concrète 1", "Action concrète 2"], '
-            '"caveats_fr": ["Précaution éventuelle en français simple"]}'
+            "1. N'invente AUCUN chiffre et AUCUNE devise (€, $, FCFA) si elle n'apparaît pas explicitement dans les données fournies.\n"
+            "2. Commence par une réponse directe et claire à la question (Oui/Non + ampleur concrète en langage courant, ex. rapport entre le plus haut et le plus bas).\n"
+            "3. ÉVITE le jargon statistique brut dans la synthèse et les constats : n'écris pas « statistique F », « eta-squared », « test post-hoc de Tukey » ou « p-value = 0 » "
+            "(ces preuves techniques sont déjà affichées dans la section « Preuve & Détails statistiques »). "
+            "Traduis-les en français clair (ex. « écart confirmé, quasiment aucune chance que ce soit dû au hasard », "
+            "« ce critère explique à lui seul 12,4 % des variations observées »). Si tu mentionnes une p-value nulle, écris toujours « p < 0,0001 », JAMAIS « p = 0 ».\n"
+            "4. Propose 2 pistes d'action métier concrètes et utiles (ne propose jamais « d'examiner les moyennes » si elles sont déjà affichées, ni de « lancer un test de Tukey » sans expliquer quoi décider).\n"
+            "5. Réponds UNIQUEMENT par un objet JSON valide :\n"
+            '{"headline_fr": "Titre court, clair et orienté réponse", '
+            '"summary_fr": "Réponse directe en 2 phrases simples compréhensibles sans formation en statistiques", '
+            '"findings_fr": ["Constat concret et chiffré 1", "Constat concret et chiffré 2", "Constat 3"], '
+            '"actions_fr": ["Action métier concrète 1", "Action métier concrète 2"], '
+            '"caveats_fr": ["Précaution simple en français courant"]}'
         )
         try:
             data = self.client.generate(
                 messages=[
                     {"role": "system", "content": system_prompt},
-                    {"role": "user", "content": json.dumps(compact_payload, ensure_ascii=False)},
+                    {"role": "user", "content": source_blob},
                 ],
                 temperature=0.2,
                 max_tokens=700,
                 metadata={"source": "vera-v1", "stage": "narration"},
             )
             parsed = _extract_json_object(data["content"])
-            headline_fr = str(parsed.get("headline_fr") or "").strip() or fallback["headline_fr"]
-            summary_fr = str(parsed.get("summary_fr") or "").strip() or fallback["summary_fr"]
-            findings_fr = [str(x).strip() for x in (parsed.get("findings_fr") or []) if str(x).strip()] or fallback["findings_fr"]
-            actions_fr = [str(x).strip() for x in (parsed.get("actions_fr") or []) if str(x).strip()] or fallback["actions_fr"]
-            caveats_fr = [str(x).strip() for x in (parsed.get("caveats_fr") or []) if str(x).strip()] or fallback["caveats_fr"]
+            headline_fr = _sanitize_french_narration(
+                str(parsed.get("headline_fr") or "").strip(), allow_euro=allow_euro
+            ) or fallback["headline_fr"]
+            summary_fr = _sanitize_french_narration(
+                str(parsed.get("summary_fr") or "").strip(), allow_euro=allow_euro
+            ) or fallback["summary_fr"]
+            findings_fr = [
+                _sanitize_french_narration(str(x).strip(), allow_euro=allow_euro)
+                for x in (parsed.get("findings_fr") or [])
+                if str(x).strip()
+            ] or fallback["findings_fr"]
+            actions_fr = [
+                _sanitize_french_narration(str(x).strip(), allow_euro=allow_euro)
+                for x in (parsed.get("actions_fr") or [])
+                if str(x).strip()
+            ] or fallback["actions_fr"]
+            caveats_fr = [
+                _sanitize_french_narration(str(x).strip(), allow_euro=allow_euro)
+                for x in (parsed.get("caveats_fr") or [])
+                if str(x).strip()
+            ] or fallback["caveats_fr"]
             return {
                 "headline_fr": headline_fr,
                 "summary_fr": summary_fr,

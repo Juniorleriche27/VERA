@@ -334,7 +334,13 @@ export function AssistantTab({
                         </article>
 
                         {turn.analysis.visualizations.length > 0 && (
-                          <div className="grid gap-4 lg:grid-cols-2">
+                          <div
+                            className={
+                              turn.analysis.visualizations.length === 1
+                                ? "grid grid-cols-1 gap-4"
+                                : "grid gap-4 lg:grid-cols-2"
+                            }
+                          >
                             {turn.analysis.visualizations.map((spec) => (
                               <VerifiedChart
                                 key={`${spec.evidence.call_id}-${spec.evidence.tool}`}
