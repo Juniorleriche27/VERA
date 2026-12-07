@@ -524,6 +524,23 @@ def create_app(
         ident = identity_verifier.resolve(request, require_auth=False)
         return {"datasets": store.list_datasets(ident.user_id)}
 
+    @app.get("/v1/datasets/{dataset_id}")
+    def get_dataset_metadata(dataset_id: str, request: Request) -> dict[str, Any]:
+        ident = identity_verifier.resolve(request, require_auth=False)
+        record = _get_dataset_record(dataset_id, owner_id=ident.user_id)
+        return {
+            "dataset_id": record["dataset_id"],
+            "filename": record["filename"],
+            "source_type": record["source_type"],
+            "source_url": record.get("source_url"),
+            "is_demo": bool(record.get("is_demo", False)),
+            "sheet_name": record.get("sheet_name"),
+            "sheets": record.get("sheets") or [],
+            "warnings": record.get("warnings") or [],
+            "profile": record["profile"],
+            "updated_at": record.get("updated_at"),
+        }
+
     @app.delete("/v1/datasets/{dataset_id}")
     def delete_dataset(dataset_id: str, request: Request) -> dict[str, Any]:
         ident = identity_verifier.resolve(request, require_auth=True)

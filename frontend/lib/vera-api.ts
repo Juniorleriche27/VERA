@@ -136,6 +136,11 @@ export const veraApi = {
   listDatasets: () =>
     requestJson<{ datasets: DatasetListItem[] }>("/v1/datasets"),
 
+  getDataset: (datasetId: string) =>
+    requestJson<DatasetUploadResponse>(
+      `/v1/datasets/${encodeURIComponent(datasetId)}`
+    ),
+
   deleteDataset: (datasetId: string) =>
     requestJson<{ deleted: boolean }>(`/v1/datasets/${encodeURIComponent(datasetId)}`, {
       method: "DELETE",

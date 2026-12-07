@@ -1,6 +1,6 @@
 "use client";
 
-import { Menu, RefreshCw } from "lucide-react";
+import { ArrowLeft, Home, Menu, RefreshCw } from "lucide-react";
 import { KoryxaUserControl } from "@/components/koryxa-user-control";
 import { VeraLogo } from "@/components/vera-logo";
 import { sourceLabelFr } from "@/lib/format-fr";
@@ -12,8 +12,11 @@ import type {
 interface TopBarProps {
   identity: AuthIdentity | null;
   dataset: DatasetUploadResponse | null;
+  activeTabLabel?: string;
+  canGoBack?: boolean;
   refreshing: boolean;
   onRefreshSheet: () => void;
+  onBack?: () => void;
   onGoHome: () => void;
   onToggleMobileMenu?: () => void;
   onSessionChange?: (signedIn: boolean) => void;
@@ -22,8 +25,11 @@ interface TopBarProps {
 export function TopBar({
   identity,
   dataset,
+  activeTabLabel,
+  canGoBack = false,
   refreshing,
   onRefreshSheet,
+  onBack,
   onGoHome,
   onToggleMobileMenu,
   onSessionChange,
@@ -61,24 +67,52 @@ export function TopBar({
           </button>
 
           {dataset && (
-            <div className="hidden min-w-0 items-center gap-2 border-l border-slate-200/80 pl-3.5 md:flex">
-              <span className="max-w-[210px] truncate text-xs font-semibold text-slate-800">
-                {dataset.filename}
-              </span>
-              <span className="shrink-0 whitespace-nowrap rounded-full bg-slate-100 px-2.5 py-0.5 text-[11px] font-medium text-slate-700">
-                {sourceLabelFr(dataset.source_type)}
-              </span>
-              {dataset.sheet_name && (
-                <span
-                  title={`Onglet actif : ${dataset.sheet_name}`}
-                  className="max-w-[150px] truncate rounded-full border border-blue-200/80 bg-blue-50/70 px-2.5 py-0.5 text-[11px] font-semibold text-[#1D4ED8]"
+            <div className="flex min-w-0 items-center gap-2 border-l border-slate-200/90 pl-3">
+              {onBack && (
+                <button
+                  type="button"
+                  onClick={onBack}
+                  aria-label={canGoBack ? "Revenir à la vue précédente" : "Retour à l'accueil"}
+                  className="inline-flex min-h-[40px] shrink-0 items-center gap-1.5 rounded-xl border border-slate-300 bg-white px-3 text-xs font-semibold text-slate-700 transition hover:border-[#2563EB] hover:bg-blue-50/50 hover:text-[#1D4ED8] motion-reduce:transition-none"
                 >
-                  {dataset.sheet_name}
-                </span>
+                  <ArrowLeft size={14} aria-hidden="true" />
+                  <span>Retour</span>
+                </button>
               )}
-              <span className="shrink-0 whitespace-nowrap text-xs font-medium text-slate-500">
-                {dataset.profile.row_count.toLocaleString("fr-FR")} lignes
-              </span>
+              <button
+                type="button"
+                onClick={onGoHome}
+                title="Retour à l'accueil (choisir un fichier)"
+                aria-label="Accueil"
+                className="hidden min-h-[40px] shrink-0 items-center gap-1.5 rounded-xl border border-slate-200 bg-slate-50/80 px-2.5 text-xs font-semibold text-slate-600 transition hover:border-slate-300 hover:bg-slate-100 hover:text-slate-900 sm:inline-flex motion-reduce:transition-none"
+              >
+                <Home size={14} aria-hidden="true" />
+                <span className="hidden lg:inline">Accueil</span>
+              </button>
+              <div className="hidden min-w-0 items-center gap-2 pl-1 md:flex">
+                <span className="max-w-[200px] truncate text-xs font-bold text-slate-900">
+                  {dataset.filename}
+                </span>
+                <span className="shrink-0 whitespace-nowrap rounded-full bg-slate-100 px-2.5 py-0.5 text-[11px] font-medium text-slate-700">
+                  {sourceLabelFr(dataset.source_type)}
+                </span>
+                {dataset.sheet_name && (
+                  <span
+                    title={`Onglet actif : ${dataset.sheet_name}`}
+                    className="max-w-[140px] truncate rounded-full border border-blue-200/80 bg-blue-50/70 px-2.5 py-0.5 text-[11px] font-semibold text-[#1D4ED8]"
+                  >
+                    {dataset.sheet_name}
+                  </span>
+                )}
+                {activeTabLabel && (
+                  <span className="hidden shrink-0 whitespace-nowrap rounded-full border border-slate-200 bg-white px-2.5 py-0.5 text-[11px] font-semibold text-slate-600 xl:inline-flex">
+                    {activeTabLabel}
+                  </span>
+                )}
+                <span className="shrink-0 whitespace-nowrap text-xs font-medium text-slate-500">
+                  {dataset.profile.row_count.toLocaleString("fr-FR")} lignes
+                </span>
+              </div>
             </div>
           )}
         </div>

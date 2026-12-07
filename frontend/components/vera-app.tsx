@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import dynamic from "next/dynamic";
+import { Loader2 } from "lucide-react";
 import { AssistantTab, type ChatTurn } from "@/components/assistant-tab";
 import { ImportHub } from "@/components/import-hub";
 import { OverviewTab } from "@/components/overview-tab";
@@ -33,6 +34,53 @@ import type {
   V1StatusResponse,
 } from "@/types/vera";
 
+const VALID_TABS: readonly WorkspaceTab[] = [
+  "overview",
+  "preparation",
+  "assistant",
+  "studio",
+  "notebook",
+];
+
+const TAB_LABELS: Record<WorkspaceTab, string> = {
+  overview: "Vue d'ensemble",
+  preparation: "Préparation",
+  assistant: "Assistant",
+  studio: "Studio d'analyses",
+  notebook: "Notebook",
+};
+
+function parseTabParam(raw: string | null): WorkspaceTab {
+  if (raw && (VALID_TABS as readonly string[]).includes(raw)) {
+    return raw as WorkspaceTab;
+  }
+  return "overview";
+}
+
+function syncBrowserUrl(
+  datasetId: string | null,
+  tab: WorkspaceTab,
+  mode: "push" | "replace" = "push"
+) {
+  if (typeof window === "undefined") return;
+  const url = new URL(window.location.href);
+  if (datasetId) {
+    url.searchParams.set("dataset", datasetId);
+    url.searchParams.set("tab", tab);
+  } else {
+    url.searchParams.delete("dataset");
+    url.searchParams.delete("tab");
+  }
+  const target = `${url.pathname}${url.search}${url.hash}`;
+  const current = `${window.location.pathname}${window.location.search}${window.location.hash}`;
+  if (target === current) return;
+  if (mode === "replace") {
+    window.history.replaceState({ datasetId, tab }, "", target);
+  } else {
+    window.history.pushState({ datasetId, tab }, "", target);
+  }
+}
+
 export function VeraApp() {
   const [status, setStatus] = useState<V1StatusResponse | null>(null);
   const [identity, setIdentity] = useState<AuthIdentity | null>(null);
@@ -45,6 +93,10 @@ export function VeraApp() {
     null
   );
   const [overviewLoading, setOverviewLoading] = useState(false);
+  const [restoringSession, setRestoringSession] = useState(() => {
+    if (typeof window === "undefined") return false;
+    return Boolean(new URLSearchParams(window.location.search).get("dataset"));
+  });
 
   const [importBusy, setImportBusy] = useState(false);
   const [importError, setImportError] = useState<string | null>(null);
@@ -52,6 +104,7 @@ export function VeraApp() {
   const [switchingSheet, setSwitchingSheet] = useState(false);
 
   const [tab, setTab] = useState<WorkspaceTab>("overview");
+  const [tabHistory, setTabHistory] = useState<WorkspaceTab[]>([]);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
 
@@ -73,6 +126,156 @@ export function VeraApp() {
     code: string;
   } | null>(null);
 
+  const selectTab = useCallback(
+    (nextTab: WorkspaceTab) => {
+      setTab((prev) => {
+        if (prev !== nextTab) {
+          setTabHistory((hist) => [...hist.slice(-10), prev]);
+        }
+        return nextTab;
+      });
+      if (dataset) {
+        syncBrowserUrl(dataset.dataset_id, nextTab, "push");
+      }
+    },
+    [dataset]
+  );
+
+  const goHome = useCallback(() => {
+    setDataset(null);
+    setOverview(null);
+    setTab("overview");
+    setTabHistory([]);
+    setImportError(null);
+    setMobileMenuOpen(false);
+    syncBrowserUrl(null, "overview", "push");
+  }, []);
+
+  const handleBack = useCallback(() => {
+    if (tabHistory.length > 0) {
+      const prevTab = tabHistory[tabHistory.length - 1];
+      setTabHistory((hist) => hist.slice(0, -1));
+      setTab(prevTab);
+      if (dataset) {
+        syncBrowserUrl(dataset.dataset_id, prevTab, "push");
+      }
+      return;
+    }
+    if (tab !== "overview" && dataset) {
+      setTab("overview");
+      syncBrowserUrl(dataset.dataset_id, "overview", "push");
+      return;
+    }
+    goHome();
+  }, [tabHistory, tab, dataset, goHome]);
+
+  const restoreDatasetById = useCallback(
+    async (
+      datasetId: string,
+      targetTab: WorkspaceTab,
+      fallbackList?: DatasetListItem[]
+    ) => {
+      setRestoringSession(true);
+      try {
+        let loadedDataset: DatasetUploadResponse | null = null;
+        try {
+          loadedDataset = await veraApi.getDataset(datasetId);
+        } catch {
+          // Fallback if older backend doesn't have GET /v1/datasets/:id
+          const item = (fallbackList || []).find((i) => i.dataset_id === datasetId);
+          if (!item) {
+            throw new Error("Jeu de données introuvable.");
+          }
+          const ovFallback = await veraApi.getOverview(datasetId);
+          loadedDataset = {
+            dataset_id: item.dataset_id,
+            filename: item.filename,
+            source_type: item.source_type,
+            source_url: item.source_url,
+            is_demo: item.is_demo,
+            sheet_name: item.sheet_name ?? ovFallback.dataset_meta?.sheet_name ?? null,
+            sheets: item.sheets?.length ? item.sheets : ovFallback.dataset_meta?.sheets,
+            profile: {
+              row_count: item.row_count,
+              column_count: item.column_count,
+              columns: [
+                ...ovFallback.available_columns.times.map((name) => ({
+                  name,
+                  dtype: "datetime64",
+                  role: "time",
+                  missing_count: 0,
+                  missing_rate: 0,
+                  unique_count: 0,
+                })),
+                ...ovFallback.available_columns.measures.map((name) => ({
+                  name,
+                  dtype: "float64",
+                  role: "measure",
+                  missing_count: 0,
+                  missing_rate: 0,
+                  unique_count: 0,
+                })),
+                ...ovFallback.available_columns.dimensions.map((name) => ({
+                  name,
+                  dtype: "object",
+                  role: "dimension",
+                  missing_count: 0,
+                  missing_rate: 0,
+                  unique_count: 0,
+                })),
+              ],
+            },
+            warnings: item.warnings?.length
+              ? item.warnings
+              : ovFallback.dataset_meta?.warnings,
+          };
+          setDataset(loadedDataset);
+          setOverview(ovFallback);
+          setTab(targetTab);
+          syncBrowserUrl(datasetId, targetTab, "replace");
+          return;
+        }
+
+        const ov = await veraApi.getOverview(datasetId);
+        setDataset(loadedDataset);
+        setOverview(ov);
+        setTab(targetTab);
+        syncBrowserUrl(datasetId, targetTab, "replace");
+        void veraApi
+          .listAnalyses(datasetId)
+          .then(async ({ analyses }) => {
+            const recentSucceeded = analyses
+              .filter((a) => a.succeeded)
+              .slice(0, 5)
+              .reverse();
+            if (recentSucceeded.length === 0) return;
+            const fullList = await Promise.all(
+              recentSucceeded.map((it) => veraApi.getAnalysis(it.analysis_id))
+            );
+            setTurns(
+              fullList.map((analysis) => ({
+                id: analysis.analysis_id,
+                question: analysis.question,
+                pending: false,
+                analysis,
+              }))
+            );
+          })
+          .catch(() => {
+            // ignore history restore failure
+          });
+      } catch {
+        // Dataset no longer exists: cleanly return to home without broken URL
+        syncBrowserUrl(null, "overview", "replace");
+        setDataset(null);
+        setOverview(null);
+      } finally {
+        setRestoringSession(false);
+      }
+    },
+    []
+  );
+
   useEffect(() => {
     let active = true;
     void Promise.all([
@@ -87,15 +290,46 @@ export function VeraApp() {
         setIdentity(me);
         setRecentDatasets(rec.datasets);
         setStudioCatalog(cat);
+        if (typeof window !== "undefined") {
+          const params = new URLSearchParams(window.location.search);
+          const urlDatasetId = params.get("dataset");
+          const urlTab = parseTabParam(params.get("tab"));
+          if (urlDatasetId) {
+            void restoreDatasetById(urlDatasetId, urlTab, rec.datasets);
+          }
+        }
       })
       .catch(() => {
-        // Backend errors are surfaced cleanly on user action
+        if (active) setRestoringSession(false);
       });
-      return () => {
+    return () => {
       active = false;
       controllerRef.current?.abort();
     };
-  }, []);
+  }, [restoreDatasetById]);
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const onPopState = () => {
+      const params = new URLSearchParams(window.location.search);
+      const urlDatasetId = params.get("dataset");
+      const urlTab = parseTabParam(params.get("tab"));
+      if (!urlDatasetId) {
+        setDataset(null);
+        setOverview(null);
+        setTab("overview");
+        setTabHistory([]);
+        return;
+      }
+      if (dataset?.dataset_id === urlDatasetId) {
+        setTab(urlTab);
+      } else {
+        void restoreDatasetById(urlDatasetId, urlTab, recentDatasets);
+      }
+    };
+    window.addEventListener("popstate", onPopState);
+    return () => window.removeEventListener("popstate", onPopState);
+  }, [dataset?.dataset_id, recentDatasets, restoreDatasetById]);
 
   const fetchOverview = useCallback(
     async (
@@ -153,6 +387,8 @@ export function VeraApp() {
       setStudioResult(null);
       setStudioError(null);
       setTab("overview");
+      setTabHistory([]);
+      syncBrowserUrl(loaded.dataset_id, "overview", "push");
       await fetchOverview(loaded.dataset_id);
       void loadSavedTurns(loaded.dataset_id);
       try {
@@ -257,6 +493,8 @@ export function VeraApp() {
       setQuestion("");
       setStudioResult(null);
       setTab("overview");
+      setTabHistory([]);
+      syncBrowserUrl(item.dataset_id, "overview", "push");
       void loadSavedTurns(item.dataset_id);
     } catch (err) {
       setImportError(readableError(err));
@@ -418,19 +656,28 @@ export function VeraApp() {
       <TopBar
         identity={identity}
         dataset={dataset}
+        activeTabLabel={dataset ? TAB_LABELS[tab] : undefined}
+        canGoBack={tabHistory.length > 0 || tab !== "overview"}
         refreshing={refreshing}
         onRefreshSheet={() => void handleRefreshSheet()}
-        onGoHome={() => {
-          setDataset(null);
-          setOverview(null);
-          setImportError(null);
-          setMobileMenuOpen(false);
-        }}
+        onBack={handleBack}
+        onGoHome={goHome}
         onToggleMobileMenu={() => setMobileMenuOpen((v) => !v)}
         onSessionChange={handleSessionChange}
       />
 
-      {!dataset || !overview ? (
+      {restoringSession && (!dataset || !overview) ? (
+        <main className="flex min-h-[calc(100vh-64px)] items-center justify-center p-6">
+          <div className="card flex items-center gap-3 px-6 py-4 text-sm font-semibold text-slate-800">
+            <Loader2
+              size={18}
+              className="animate-spin text-[#2563EB] motion-reduce:animate-none"
+              aria-hidden="true"
+            />
+            <span>Reprise de votre espace de travail...</span>
+          </div>
+        </main>
+      ) : !dataset || !overview ? (
         <main>
           <ImportHub
             demos={status?.demos || []}
@@ -449,7 +696,7 @@ export function VeraApp() {
         <div className="flex min-h-0 flex-1 overflow-hidden">
           <Sidebar
             activeTab={tab}
-            onSelectTab={setTab}
+            onSelectTab={selectTab}
             dataset={dataset}
             recentDatasets={recentDatasets}
             engineToolCount={status?.engine_tool_count || 102}
@@ -457,11 +704,7 @@ export function VeraApp() {
             onToggleCollapsed={() => setSidebarCollapsed((v) => !v)}
             mobileOpen={mobileMenuOpen}
             onCloseMobile={() => setMobileMenuOpen(false)}
-            onNewDataset={() => {
-              setDataset(null);
-              setOverview(null);
-              setImportError(null);
-            }}
+            onNewDataset={goHome}
             onOpenRecent={(item) => void handleOpenRecent(item)}
           />
 
@@ -474,10 +717,10 @@ export function VeraApp() {
                   setDataset(updated);
                   await fetchOverview(updated.dataset_id);
                 }}
-                onGoToOverview={() => setTab("overview")}
+                onGoToOverview={() => selectTab("overview")}
                 onSendPlanToNotebook={(code) => {
                   setPendingNotebookSnippet({ id: String(Date.now()), code });
-                  setTab("notebook");
+                  selectTab("notebook");
                 }}
               />
             )}
@@ -538,13 +781,13 @@ export function VeraApp() {
                     onUpdateColumnRoles={(r) => void handleUpdateColumnRoles(r)}
                     onOpenCleaningInNotebook={(code) => {
                       setPendingNotebookSnippet({ id: String(Date.now()), code });
-                      setTab("notebook");
+                      selectTab("notebook");
                     }}
                     onSelectColumns={(next) =>
                       void fetchOverview(dataset.dataset_id, next)
                     }
                     onAskSuggested={(q) => {
-                      setTab("assistant");
+                      selectTab("assistant");
                       void handleRunAssistant(q);
                     }}
                   />
