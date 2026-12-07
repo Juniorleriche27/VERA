@@ -16,6 +16,7 @@ from agent.knowlia_planner import KnowliaClient, KnowliaNarrator, KnowliaPlanner
 from agent.local_planner import LocalIntentPlanner
 from agent.meta_planner import MetaModelConfigurationError, MetaModelError, MetaModelPlanner
 from agent.pipeline import PipelineError
+from agent.preprocessing_agent import PreprocessingAgent
 from backend.analysis import _brief_payload, run_analysis
 from backend.config import AppSettings, get_settings
 from backend.identity import KoryxaIdentityVerifier
@@ -674,6 +675,13 @@ def create_app(
             "profile": record["profile"],
             "updated_at": record["updated_at"],
         }
+
+    @app.get("/v1/datasets/{dataset_id}/preprocessing/plan")
+    def dataset_preprocessing_plan(dataset_id: str, request: Request) -> dict[str, Any]:
+        ident = identity_verifier.resolve(request, require_auth=False)
+        record = _get_dataset_record(dataset_id, owner_id=ident.user_id)
+        agent = PreprocessingAgent()
+        return agent.diagnose(record["frame"], record["profile"])
 
     @app.get("/v1/studio/catalog")
     def studio_catalog() -> dict[str, Any]:

@@ -7,6 +7,7 @@ import type {
   DatasetOverviewResponse,
   DatasetPreview,
   DatasetUploadResponse,
+  PreprocessingPlanResponse,
   StudioCatalogResponse,
   StudioRunResult,
   V1StatusResponse,
@@ -222,6 +223,11 @@ export const veraApi = {
     ),
 
   getStudioCatalog: () => requestJson<StudioCatalogResponse>("/v1/studio/catalog"),
+
+  getPreprocessingPlan: (datasetId: string) =>
+    requestJson<PreprocessingPlanResponse>(
+      `/v1/datasets/${encodeURIComponent(datasetId)}/preprocessing/plan`
+    ),
 
   runStudioTool: (
     datasetId: string,

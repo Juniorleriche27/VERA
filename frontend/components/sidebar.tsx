@@ -10,11 +10,12 @@ import {
   PanelLeftOpen,
   ShieldCheck,
   SlidersHorizontal,
+  Wand2,
   X,
 } from "lucide-react";
 import type { DatasetListItem, DatasetUploadResponse } from "@/types/vera";
 
-export type WorkspaceTab = "overview" | "assistant" | "studio" | "notebook";
+export type WorkspaceTab = "overview" | "preparation" | "assistant" | "studio" | "notebook";
 
 interface SidebarProps {
   activeTab: WorkspaceTab;
@@ -54,6 +55,12 @@ export function Sidebar({
       label: "Vue d'ensemble",
       hint: "Indicateurs & prévisions",
       icon: LayoutDashboard,
+    },
+    {
+      id: "preparation",
+      label: "Préparation",
+      hint: "Agent nettoyage",
+      icon: Wand2,
     },
     {
       id: "assistant",

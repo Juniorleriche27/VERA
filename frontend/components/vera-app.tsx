@@ -5,6 +5,7 @@ import dynamic from "next/dynamic";
 import { AssistantTab, type ChatTurn } from "@/components/assistant-tab";
 import { ImportHub } from "@/components/import-hub";
 import { OverviewTab } from "@/components/overview-tab";
+import { PreparationTab } from "@/components/preparation-tab";
 import { Sidebar, type WorkspaceTab } from "@/components/sidebar";
 import { StudioTab } from "@/components/studio-tab";
 import { TopBar } from "@/components/top-bar";
@@ -465,6 +466,17 @@ export function VeraApp() {
           />
 
           <main className="min-h-0 min-w-0 flex-1 overflow-hidden">
+            {tab === "preparation" && (
+              <PreparationTab
+                key={`${dataset.dataset_id}:${dataset.sheet_name || "default"}`}
+                dataset={dataset}
+                onSendPlanToNotebook={(code) => {
+                  setPendingNotebookSnippet({ id: String(Date.now()), code });
+                  setTab("notebook");
+                }}
+              />
+            )}
+
             {tab === "assistant" && (
               <AssistantTab
                 datasetName={dataset.filename}

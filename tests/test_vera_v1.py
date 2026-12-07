@@ -471,3 +471,40 @@ def test_overview_granularity_filters_row_count_and_manual_column_roles():
     assert "cout_fcfa" not in ov_after["available_columns"]["measures"]
 
 
+def test_preprocessing_agent_proposes_median_knn_interpolation_and_key_dedup():
+    # 1. Time series dataset (GDP/PIB) -> recommends linear_interpolation
+    ts_csv = (
+        "date,pib_milliards\n"
+        "2020-01-01,100.0\n"
+        "2021-01-01,104.5\n"
+        "2022-01-01,\n"
+        "2023-01-01,113.2\n"
+        "2024-01-01,118.0\n"
+        "2025-01-01,123.5\n"
+    ).encode("utf-8")
+    client = _make_client()
+    up_ts = client.post("/v1/datasets/upload", files={"file": ("pib.csv", ts_csv, "text/csv")})
+    assert up_ts.status_code == 201
+    plan_ts = client.get(f"/v1/datasets/{up_ts.json()['dataset_id']}/preprocessing/plan").json()
+    assert plan_ts["mode"] == "diagnostic_only"
+    pib_prop = next(p for p in plan_ts["proposals"] if p["column"] == "pib_milliards")
+    assert pib_prop["recommended_method"] == "linear_interpolation"
+    opt_keys = {o["key"] for o in pib_prop["options"]}
+    assert {"impute_median", "knn_imputation", "linear_interpolation", "impute_mean"} <= opt_keys
+
+    # 2. Transactional dataset with duplicate ID & skewed missing measure -> recommends median + key dedup
+    rows = ["ID_Commande,Catégorie,Montant_Net"]
+    for i in range(1, 26):
+        cid = "CMD-001" if i in (1, 2) else f"CMD-{i:03d}"
+        val = "" if i in (3, 4, 5) else str(10000 if i == 25 else i * 10)
+        rows.append(f"{cid},CatA,{val}")
+    tx_csv = "\n".join(rows).encode("utf-8")
+    up_tx = client.post("/v1/datasets/upload", files={"file": ("tx.csv", tx_csv, "text/csv")})
+    assert up_tx.status_code == 201
+    plan_tx = client.get(f"/v1/datasets/{up_tx.json()['dataset_id']}/preprocessing/plan").json()
+    by_cat = {p["category"]: p for p in plan_tx["proposals"]}
+    assert "duplicates" in by_cat
+    assert by_cat["duplicates"]["column"] == "ID_Commande"
+    assert by_cat["missing_numeric"]["recommended_method"] == "impute_median"
+
+

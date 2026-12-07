@@ -361,3 +361,46 @@ export interface AnalysisEvent {
   timestamp: string;
   payload: Record<string, unknown>;
 }
+
+export interface PreprocessingOption {
+  key: string;
+  label: string;
+  pros_fr: string;
+  recommended: boolean;
+}
+
+export interface PreprocessingProposal {
+  id: string;
+  category: string;
+  category_label: string;
+  column: string | null;
+  severity: "high" | "medium" | "info" | string;
+  affected_rows: number;
+  affected_percent: number;
+  title: string;
+  diagnosis_fr: string;
+  recommended_method: string;
+  rationale_fr: string;
+  options: PreprocessingOption[];
+  stats: Record<string, unknown>;
+}
+
+export interface PreprocessingPlanResponse {
+  agent: string;
+  version: string;
+  mode: "diagnostic_only" | string;
+  dataset_structure: {
+    row_count: number;
+    column_count: number;
+    is_continuous_time_series: boolean;
+    numeric_column_count: number;
+  };
+  counts: {
+    total: number;
+    high: number;
+    medium: number;
+    info: number;
+  };
+  summary_fr: string;
+  proposals: PreprocessingProposal[];
+}

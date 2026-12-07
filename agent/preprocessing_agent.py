@@ -1,0 +1,547 @@
+"""Dedicated Preprocessing & Data Preparation Diagnostic Agent for VERA.
+
+Inspects dataset structure, distributions, skewness, correlations, temporal continuity,
+duplicates, missing values, outliers, and zero-value edge cases to generate a
+scientifically justified, human-in-the-loop preprocessing plan.
+
+Strictly read-only in Phase 1: never mutates the dataset silently; every action
+is presented as an auditable proposal for explicit user approval or rejection.
+"""
+from __future__ import annotations
+
+from math import isfinite
+import re
+from typing import Any, Mapping
+
+import numpy as np
+import pandas as pd
+
+
+_ID_COL_RE = re.compile(
+    r"(?:^id$|^id[_\s]|_id$|^code[_\s]|_code$|^ref[_\s]|_ref$|^num[_\s]|^numero[_\s]|^numéro[_\s])",
+    re.IGNORECASE,
+)
+_UNIT_PRICE_RE = re.compile(r"(?:prix|price|tarif|cout|coût|cost)", re.IGNORECASE)
+
+
+def _fmt_fr(value: Any, decimals: int = 2) -> str:
+    if isinstance(value, bool) or not isinstance(value, (int, float, np.number)):
+        return str(value)
+    f = float(value)
+    if not isfinite(f):
+        return "—"
+    if abs(f) >= 1000 and float(round(f, 0)).is_integer():
+        return f"{f:,.0f}".replace(",", " ")
+    if float(f).is_integer():
+        return str(int(f))
+    return f"{f:.{decimals}f}".replace(".", ",")
+
+
+def _is_continuous_time_series(frame: pd.DataFrame, profile: Mapping[str, Any]) -> bool:
+    """Detect if the dataset behaves like an ordered single-entity time series (e.g. GDP/PIB, macro, sensor)."""
+    cols = profile.get("columns") or []
+    time_cols = [c["name"] for c in cols if c.get("role") == "time" and c["name"] in frame.columns]
+    if not time_cols or len(frame) < 5:
+        return False
+    t_series = pd.to_datetime(frame[time_cols[0]], errors="coerce").dropna()
+    if len(t_series) < 5:
+        return False
+    # Unique or near-unique timestamps (>= 95% unique) indicate a continuous series rather than multi-row transactions
+    return (t_series.nunique() / len(t_series)) >= 0.95
+
+
+def _best_numeric_correlation(
+    frame: pd.DataFrame,
+    target_col: str,
+    numeric_cols: list[str],
+) -> tuple[str | None, float]:
+    others = [c for c in numeric_cols if c != target_col]
+    if not others:
+        return None, 0.0
+    best_col: str | None = None
+    best_abs_r = 0.0
+    s_target = pd.to_numeric(frame[target_col], errors="coerce")
+    for col in others:
+        s_other = pd.to_numeric(frame[col], errors="coerce")
+        valid = s_target.notna() & s_other.notna()
+        if int(valid.sum()) < 10:
+            continue
+        r = s_target[valid].corr(s_other[valid])
+        if pd.notna(r) and isfinite(float(r)) and abs(float(r)) > best_abs_r:
+            best_abs_r = abs(float(r))
+            best_col = col
+    return best_col, round(best_abs_r, 2)
+
+
+class PreprocessingAgent:
+    """Specialized diagnostic agent proposing human-approved preprocessing strategies."""
+
+    agent_name = "VERA Preprocessing Agent"
+    version = "1.0.0"
+
+    def diagnose(
+        self,
+        frame: pd.DataFrame,
+        profile: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        row_count = int(len(frame))
+        col_count = int(len(frame.columns))
+        columns = list(profile.get("columns") or [])
+        numeric_cols = [
+            c["name"]
+            for c in columns
+            if c.get("role") == "measure" and c["name"] in frame.columns
+        ]
+        is_time_series = _is_continuous_time_series(frame, profile)
+
+        proposals: list[dict[str, Any]] = []
+        proposal_idx = 1
+
+        def add_proposal(item: dict[str, Any]) -> None:
+            nonlocal proposal_idx
+            item["id"] = f"prep-{proposal_idx:02d}"
+            proposal_idx += 1
+            proposals.append(item)
+
+        # 1. Exact duplicate rows
+        exact_dups = int(frame.duplicated().sum()) if row_count > 0 else 0
+        if exact_dups > 0:
+            rate_pct = round((exact_dups / max(1, row_count)) * 100.0, 2)
+            add_proposal(
+                {
+                    "category": "duplicates",
+                    "category_label": "Doublons exacts",
+                    "column": None,
+                    "severity": "high" if rate_pct >= 1.0 or exact_dups >= 10 else "medium",
+                    "affected_rows": exact_dups,
+                    "affected_percent": rate_pct,
+                    "title": f"{exact_dups} ligne(s) strictement identique(s) détectée(s)",
+                    "diagnosis_fr": (
+                        f"{exact_dups} ligne(s) ({_fmt_fr(rate_pct)} % du fichier) sont des copies exactes "
+                        "sur l'ensemble des colonnes, ce qui gonfle artificiellement les totaux."
+                    ),
+                    "recommended_method": "drop_exact_duplicates",
+                    "rationale_fr": (
+                        "La suppression des doublons exacts en conservant la première occurrence élimine "
+                        "le double comptage sans perte d'information réelle."
+                    ),
+                    "options": [
+                        {
+                            "key": "drop_exact_duplicates",
+                            "label": "Supprimer les doublons exacts (garder la 1re ligne)",
+                            "pros_fr": "Élimine immédiatement les doubles comptages.",
+                            "recommended": True,
+                        },
+                        {
+                            "key": "keep_as_is",
+                            "label": "Conserver tel quel (ne rien modifier)",
+                            "pros_fr": "Utile si des lignes identiques représentent de vrais événements répétés.",
+                            "recommended": False,
+                        },
+                    ],
+                    "stats": {"exact_duplicates": exact_dups},
+                }
+            )
+
+        # 2. Primary-key / identifier duplicates (e.g. ID_Commande)
+        if row_count >= 20:
+            for col in frame.columns:
+                cname = str(col)
+                if not _ID_COL_RE.search(cname):
+                    continue
+                non_null = frame[col].dropna()
+                n_valid = len(non_null)
+                if n_valid < 20:
+                    continue
+                n_unique = int(non_null.nunique())
+                ratio = n_unique / n_valid
+                if 0.90 <= ratio < 1.0:
+                    dup_keys = int(n_valid - n_unique)
+                    rate_pct = round((dup_keys / max(1, row_count)) * 100.0, 2)
+                    add_proposal(
+                        {
+                            "category": "duplicates",
+                            "category_label": "Doublons d'identifiant",
+                            "column": cname,
+                            "severity": "high",
+                            "affected_rows": dup_keys,
+                            "affected_percent": rate_pct,
+                            "title": f"{dup_keys} doublon(s) sur la clé « {cname} »",
+                            "diagnosis_fr": (
+                                f"La colonne « {cname} » agit comme un identifiant unique ({_fmt_fr(ratio * 100)} % "
+                                f"de valeurs distinctes), mais {dup_keys} identifiant(s) apparaissent plusieurs fois "
+                                "avec des lignes potentiellement différentes."
+                            ),
+                            "recommended_method": "deduplicate_key_keep_first",
+                            "rationale_fr": (
+                                "Conserver la première occurrence par identifiant garantit l'unicité de la clé "
+                                "tout en préservant un journal d'audit. Vous pouvez aussi préférer la dernière "
+                                "occurrence si le fichier est un historique de mises à jour."
+                            ),
+                            "options": [
+                                {
+                                    "key": "deduplicate_key_keep_first",
+                                    "label": f"Dédupliquer sur « {cname} » (garder la 1re occurrence)",
+                                    "pros_fr": "Restaure l'unicité de la clé primaire.",
+                                    "recommended": True,
+                                },
+                                {
+                                    "key": "deduplicate_key_keep_last",
+                                    "label": f"Dédupliquer sur « {cname} » (garder la dernière occurrence)",
+                                    "pros_fr": "Préférable si les lignes les plus récentes remplacent les anciennes.",
+                                    "recommended": False,
+                                },
+                                {
+                                    "key": "flag_duplicate_key",
+                                    "label": "Conserver et marquer dans une colonne drapeau",
+                                    "pros_fr": "Aucune suppression — idéal pour un audit manuel préalable.",
+                                    "recommended": False,
+                                },
+                            ],
+                            "stats": {
+                                "unique_count": n_unique,
+                                "duplicate_key_count": dup_keys,
+                                "uniqueness_percent": round(ratio * 100.0, 2),
+                            },
+                        }
+                    )
+
+        # 3. Missing values (numeric & categorical)
+        for col_meta in columns:
+            cname = str(col_meta.get("name") or "")
+            if cname not in frame.columns or col_meta.get("role") == "ignore":
+                continue
+            series = frame[cname]
+            missing_cnt = int(series.isna().sum())
+            if missing_cnt <= 0:
+                continue
+            rate_pct = round((missing_cnt / max(1, row_count)) * 100.0, 2)
+            role = str(col_meta.get("role") or "dimension")
+
+            if role == "measure" and pd.api.types.is_numeric_dtype(series):
+                non_null = pd.to_numeric(series, errors="coerce").dropna()
+                if non_null.empty:
+                    continue
+                med_val = float(non_null.median())
+                mean_val = float(non_null.mean())
+                skew_raw = float(non_null.skew()) if len(non_null) >= 3 else 0.0
+                skew_val = skew_raw if isfinite(skew_raw) else 0.0
+                q1, q3 = float(non_null.quantile(0.25)), float(non_null.quantile(0.75))
+                iqr = q3 - q1
+                outlier_cnt = int(((non_null < q1 - 1.5 * iqr) | (non_null > q3 + 1.5 * iqr)).sum()) if iqr > 0 else 0
+                best_corr_col, best_corr_r = _best_numeric_correlation(frame, cname, numeric_cols)
+
+                # Decide recommended strategy scientifically (preferring median over mean by default)
+                if is_time_series and rate_pct <= 25.0:
+                    rec_method = "linear_interpolation"
+                    rationale = (
+                        f"Votre fichier présente une structure de série temporelle continue : "
+                        f"l'interpolation linéaire préserve la continuité entre les périodes encadrantes "
+                        f"(idéal pour des séries comme PIB, cours ou ventes agrégées). "
+                        f"La médiane ({_fmt_fr(med_val)}) reste disponible en alternative robuste."
+                    )
+                elif best_corr_col and best_corr_r >= 0.45 and row_count <= 50_000:
+                    rec_method = "knn_imputation"
+                    rationale = (
+                        f"« {cname} » est fortement corrélée à « {best_corr_col} » (|r| = {_fmt_fr(best_corr_r)}) : "
+                        f"l'imputation par k plus proches voisins (KNN, k=5) exploite cette relation pour estimer "
+                        f"chaque valeur manquante plus finement qu'une constante, tandis que la médiane "
+                        f"({_fmt_fr(med_val)}) offre une alternative simple et robuste."
+                    )
+                else:
+                    rec_method = "impute_median"
+                    skew_note = (
+                        f"distribution asymétrique (skewness = {_fmt_fr(skew_val)})"
+                        if abs(skew_val) >= 0.5
+                        else f"{outlier_cnt} valeur(s) extrême(s)"
+                        if outlier_cnt > 0
+                        else "meilleure robustesse statistique face aux valeurs extrêmes"
+                    )
+                    rationale = (
+                        f"La médiane ({_fmt_fr(med_val)}) est recommandée plutôt que la moyenne ({_fmt_fr(mean_val)}) "
+                        f"pour « {cname} » ({skew_note}). Elle préserve la tendance centrale sans être tirée par les extrêmes."
+                    )
+
+                options = [
+                    {
+                        "key": "impute_median",
+                        "label": f"Remplacer par la médiane ({_fmt_fr(med_val)})",
+                        "pros_fr": "Robuste aux valeurs aberrantes et aux distributions asymétriques.",
+                        "recommended": rec_method == "impute_median",
+                    },
+                    {
+                        "key": "knn_imputation",
+                        "label": "Imputation par k plus proches voisins (KNN, k=5)",
+                        "pros_fr": (
+                            f"Utilise les variables corrélées (ex. « {best_corr_col} », |r| = {_fmt_fr(best_corr_r)}) pour estimer localement."
+                            if best_corr_col
+                            else "Estime chaque valeur manquante à partir des observations les plus similaires."
+                        ),
+                        "recommended": rec_method == "knn_imputation",
+                    },
+                    {
+                        "key": "linear_interpolation",
+                        "label": "Interpolation linéaire (séries temporelles / continues)",
+                        "pros_fr": "Reconstruit les trous en suivant la progression chronologique (ex. PIB, courbes).",
+                        "recommended": rec_method == "linear_interpolation",
+                    },
+                    {
+                        "key": "impute_mean",
+                        "label": f"Remplacer par la moyenne ({_fmt_fr(mean_val)})",
+                        "pros_fr": "Conserve la moyenne globale (pertinent uniquement si distribution symétrique sans outliers).",
+                        "recommended": rec_method == "impute_mean",
+                    },
+                    {
+                        "key": "drop_rows",
+                        "label": f"Supprimer les {missing_cnt.toLocaleString('fr-FR') if False else missing_cnt} ligne(s) incomplète(s)",
+                        "pros_fr": "Aucune valeur estimée (recommandé seulement si le taux de manque est faible).",
+                        "recommended": False,
+                    },
+                ]
+
+                add_proposal(
+                    {
+                        "category": "missing_numeric",
+                        "category_label": "Valeurs manquantes (numérique)",
+                        "column": cname,
+                        "severity": "high" if rate_pct >= 5.0 else "medium",
+                        "affected_rows": missing_cnt,
+                        "affected_percent": rate_pct,
+                        "title": f"{missing_cnt} valeur(s) manquante(s) dans « {cname} » ({_fmt_fr(rate_pct)} %)",
+                        "diagnosis_fr": (
+                            f"La variable numérique « {cname} » comporte {missing_cnt} cellule(s) vide(s) "
+                            f"({_fmt_fr(rate_pct)} %). Médiane = {_fmt_fr(med_val)}, Moyenne = {_fmt_fr(mean_val)}, "
+                            f"Asymétrie = {_fmt_fr(skew_val)}."
+                        ),
+                        "recommended_method": rec_method,
+                        "rationale_fr": rationale,
+                        "options": options,
+                        "stats": {
+                            "missing_count": missing_cnt,
+                            "median": round(med_val, 3),
+                            "mean": round(mean_val, 3),
+                            "skewness": round(skew_val, 3),
+                            "best_correlated_column": best_corr_col,
+                            "best_correlation": best_corr_r,
+                        },
+                    }
+                )
+            else:
+                non_null = series.dropna().astype(str).str.strip()
+                non_null = non_null[non_null != ""]
+                top_val = str(non_null.value_counts().index[0]) if not non_null.empty else "Inconnu"
+                top_share = (
+                    round((int(non_null.value_counts().iloc[0]) / len(non_null)) * 100.0, 1)
+                    if not non_null.empty
+                    else 0.0
+                )
+                rec_cat = "fill_unknown" if rate_pct >= 2.0 else "impute_mode"
+                rationale = (
+                    f"Avec {_fmt_fr(rate_pct)} % de cellules vides dans « {cname} », créer une catégorie explicite "
+                    "« Non renseigné » évite de gonfler artificiellement la modalité majoritaire."
+                    if rec_cat == "fill_unknown"
+                    else f"Le taux de valeurs manquantes est très faible ({_fmt_fr(rate_pct)} %) : "
+                    f"le remplacement par le mode (« {top_val} », {_fmt_fr(top_share)} % des cas) ou par "
+                    "« Non renseigné » a un impact minimal sur la distribution."
+                )
+                add_proposal(
+                    {
+                        "category": "missing_categorical",
+                        "category_label": "Valeurs manquantes (catégorie)",
+                        "column": cname,
+                        "severity": "medium" if rate_pct >= 1.0 else "info",
+                        "affected_rows": missing_cnt,
+                        "affected_percent": rate_pct,
+                        "title": f"{missing_cnt} cellule(s) vide(s) dans « {cname} » ({_fmt_fr(rate_pct)} %)",
+                        "diagnosis_fr": (
+                            f"La dimension « {cname} » contient {missing_cnt} valeur(s) absente(s). "
+                            f"Modalité la plus fréquente : « {top_val} » ({_fmt_fr(top_share)} %)."
+                        ),
+                        "recommended_method": rec_cat,
+                        "rationale_fr": rationale,
+                        "options": [
+                            {
+                                "key": "fill_unknown",
+                                "label": "Remplacer par « Non renseigné »",
+                                "pros_fr": "Préserve l'information de manque sans biaiser les autres catégories.",
+                                "recommended": rec_cat == "fill_unknown",
+                            },
+                            {
+                                "key": "impute_mode",
+                                "label": f"Remplacer par le mode (« {top_val} »)",
+                                "pros_fr": "Conserve exactement l'ensemble des catégories existantes.",
+                                "recommended": rec_cat == "impute_mode",
+                            },
+                            {
+                                "key": "drop_rows",
+                                "label": f"Supprimer les {missing_cnt} ligne(s) incomplète(s)",
+                                "pros_fr": "Écarte les lignes sans inventer de catégorie.",
+                                "recommended": False,
+                            },
+                        ],
+                        "stats": {
+                            "missing_count": missing_cnt,
+                            "mode": top_val,
+                            "mode_share_percent": top_share,
+                        },
+                    }
+                )
+
+        # 4. Outliers & Edge values on numeric columns
+        for cname in numeric_cols:
+            non_null = pd.to_numeric(frame[cname], errors="coerce").dropna()
+            if len(non_null) < 20:
+                continue
+            q1 = float(non_null.quantile(0.25))
+            q3 = float(non_null.quantile(0.75))
+            iqr = q3 - q1
+            if iqr > 0:
+                low_fence = q1 - 1.5 * iqr
+                high_fence = q3 + 1.5 * iqr
+                low_out = int((non_null < low_fence).sum())
+                high_out = int((non_null > high_fence).sum())
+                total_out = low_out + high_out
+                out_pct = round((total_out / len(non_null)) * 100.0, 2)
+                neg_cnt = int((non_null < 0).sum())
+
+                if total_out > 0 and (total_out >= 10 or out_pct >= 0.5):
+                    extra_neg = (
+                        f" (dont {neg_cnt} valeur(s) négative(s), ex. retours ou avoirs)"
+                        if neg_cnt > 0
+                        else ""
+                    )
+                    add_proposal(
+                        {
+                            "category": "outliers",
+                            "category_label": "Valeurs aberrantes (IQR)",
+                            "column": cname,
+                            "severity": "medium" if out_pct >= 2.0 else "info",
+                            "affected_rows": total_out,
+                            "affected_percent": out_pct,
+                            "title": f"{total_out} valeur(s) extrême(s) dans « {cname} » ({_fmt_fr(out_pct)} %)",
+                            "diagnosis_fr": (
+                                f"Selon la règle robuste de Tukey (IQR), {total_out} observation(s) sortent de "
+                                f"l'intervalle [{_fmt_fr(low_fence)} ; {_fmt_fr(high_fence)}] "
+                                f"(min = {_fmt_fr(float(non_null.min()))}, max = {_fmt_fr(float(non_null.max()))}){extra_neg}."
+                            ),
+                            "recommended_method": "flag_outliers",
+                            "rationale_fr": (
+                                "Dans des données métier (ventes, quantités, montants), les valeurs extrêmes "
+                                "correspondent souvent à de vraies grosses commandes ou des retours. Les marquer "
+                                "dans une colonne dédiée plutôt que les supprimer préserve la vérité comptable."
+                            ),
+                            "options": [
+                                {
+                                    "key": "flag_outliers",
+                                    "label": f"Conserver et créer une colonne drapeau « {cname}_outlier »",
+                                    "pros_fr": "Permet d'analyser avec ou sans extrêmes sans perdre de données réelles.",
+                                    "recommended": True,
+                                },
+                                {
+                                    "key": "winsorize_iqr",
+                                    "label": f"Écrêter (Winsorisation) aux bornes [{_fmt_fr(low_fence)} ; {_fmt_fr(high_fence)}]",
+                                    "pros_fr": "Réduit l'influence des pics extrêmes sur les régressions et moyennes.",
+                                    "recommended": False,
+                                },
+                                {
+                                    "key": "drop_outliers",
+                                    "label": "Supprimer les lignes aberrantes",
+                                    "pros_fr": "À réserver aux erreurs de saisie confirmées.",
+                                    "recommended": False,
+                                },
+                            ],
+                            "stats": {
+                                "outlier_count": total_out,
+                                "lower_fence": round(low_fence, 2),
+                                "upper_fence": round(high_fence, 2),
+                                "min": round(float(non_null.min()), 2),
+                                "max": round(float(non_null.max()), 2),
+                                "negative_count": neg_cnt,
+                            },
+                        }
+                    )
+
+            # Zero-value check on price / unit-cost columns (division-by-zero risk)
+            if _UNIT_PRICE_RE.search(cname):
+                zero_cnt = int((non_null == 0).sum())
+                if zero_cnt > 0:
+                    z_pct = round((zero_cnt / len(non_null)) * 100.0, 2)
+                    add_proposal(
+                        {
+                            "category": "domain_check",
+                            "category_label": "Contrôle métier (valeurs nulles)",
+                            "column": cname,
+                            "severity": "info",
+                            "affected_rows": zero_cnt,
+                            "affected_percent": z_pct,
+                            "title": f"{zero_cnt} ligne(s) à 0,00 dans « {cname} »",
+                            "diagnosis_fr": (
+                                f"« {cname} » contient {zero_cnt} valeur(s) exactement égale(s) à 0 ({_fmt_fr(z_pct)} %), "
+                                "ce qui peut provoquer des divisions par zéro ou indiquer des articles offerts / anomalies de tarif."
+                            ),
+                            "recommended_method": "flag_zero_values",
+                            "rationale_fr": (
+                                "Marquer ces lignes permet de vérifier s'il s'agit de promotions légitimes (gratuités) "
+                                "ou d'erreurs de catalogue avant tout calcul de marge ou de ratio."
+                            ),
+                            "options": [
+                                {
+                                    "key": "flag_zero_values",
+                                    "label": "Conserver et signaler dans un rapport d'audit",
+                                    "pros_fr": "Évite de supprimer des offres gratuites légitimes.",
+                                    "recommended": True,
+                                },
+                                {
+                                    "key": "replace_zero_with_median",
+                                    "label": f"Remplacer les zéros par la médiane hors-zéro ({_fmt_fr(float(non_null[non_null > 0].median()))})",
+                                    "pros_fr": "Corrige les prix manquants encodés en 0.",
+                                    "recommended": False,
+                                },
+                                {
+                                    "key": "drop_zero_rows",
+                                    "label": f"Exclure les {zero_cnt} ligne(s) à 0",
+                                    "pros_fr": "Élimine tout risque de division par zéro.",
+                                    "recommended": False,
+                                },
+                            ],
+                            "stats": {"zero_count": zero_cnt},
+                        }
+                    )
+
+        # Sort by severity (high -> medium -> info)
+        sev_order = {"high": 0, "medium": 1, "info": 2}
+        proposals.sort(key=lambda p: (sev_order.get(p["severity"], 3), -p["affected_rows"]))
+
+        high_count = sum(1 for p in proposals if p["severity"] == "high")
+        medium_count = sum(1 for p in proposals if p["severity"] == "medium")
+        info_count = sum(1 for p in proposals if p["severity"] == "info")
+
+        summary_fr = (
+            "Votre jeu de données est déjà très propre : aucune anomalie majeure de pré-traitement détectée."
+            if not proposals
+            else (
+                f"L'Agent Préparation a détecté {len(proposals)} point(s) d'amélioration "
+                f"({high_count} prioritaire(s), {medium_count} modéré(s), {info_count} contrôle(s) métier). "
+                "Examinez chaque proposition ci-dessous et approuvez ou ajustez la méthode souhaitée."
+            )
+        )
+
+        return {
+            "agent": self.agent_name,
+            "version": self.version,
+            "mode": "diagnostic_only",
+            "dataset_structure": {
+                "row_count": row_count,
+                "column_count": col_count,
+                "is_continuous_time_series": is_time_series,
+                "numeric_column_count": len(numeric_cols),
+            },
+            "counts": {
+                "total": len(proposals),
+                "high": high_count,
+                "medium": medium_count,
+                "info": info_count,
+            },
+            "summary_fr": summary_fr,
+            "proposals": proposals,
+        }
