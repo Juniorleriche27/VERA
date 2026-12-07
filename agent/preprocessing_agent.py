@@ -9,9 +9,11 @@ is presented as an auditable proposal for explicit user approval or rejection.
 """
 from __future__ import annotations
 
+import hashlib
+import json
 from math import isfinite
 import re
-from typing import Any, Mapping
+from typing import Any, Mapping, Sequence
 
 import numpy as np
 import pandas as pd
@@ -48,6 +50,107 @@ def _is_continuous_time_series(frame: pd.DataFrame, profile: Mapping[str, Any]) 
         return False
     # Unique or near-unique timestamps (>= 95% unique) indicate a continuous series rather than multi-row transactions
     return (t_series.nunique() / len(t_series)) >= 0.95
+
+
+def _knn_impute_column(frame: pd.DataFrame, target_col: str, k: int = 5) -> pd.Series:
+    """Fast deterministic KNN imputation using scipy cKDTree on standardized numeric predictors."""
+    target = pd.to_numeric(frame[target_col], errors="coerce")
+    missing_mask = target.isna()
+    if not bool(missing_mask.any()):
+        return target
+
+    num_cols = [
+        c
+        for c in frame.columns
+        if c != target_col and pd.api.types.is_numeric_dtype(frame[c])
+    ]
+    if not num_cols:
+        return target.fillna(float(target.median()))
+
+    feat_df = frame[num_cols].apply(pd.to_numeric, errors="coerce")
+    feat_df = feat_df.fillna(feat_df.median())
+    valid_cols = [
+        c for c in feat_df.columns if feat_df[c].notna().all() and float(feat_df[c].std() or 0) > 0
+    ]
+    if not valid_cols:
+        return target.fillna(float(target.median()))
+
+    mat = feat_df[valid_cols].to_numpy(dtype=float)
+    means = mat.mean(axis=0)
+    stds = mat.std(axis=0)
+    stds[stds == 0] = 1.0
+    mat_norm = (mat - means) / stds
+
+    obs_mask = ~missing_mask.to_numpy()
+    if int(obs_mask.sum()) < 2:
+        return target.fillna(float(target.median()))
+
+    obs_X = mat_norm[obs_mask]
+    obs_y = target.to_numpy(dtype=float)[obs_mask]
+    miss_X = mat_norm[~obs_mask]
+
+    k_eff = min(max(1, int(k)), len(obs_y))
+    # Cap reference pool deterministically if huge so pure-NumPy batched KNN stays <150ms
+    if len(obs_X) > 4000:
+        step = max(1, len(obs_X) // 4000)
+        obs_X_ref = obs_X[::step]
+        obs_y_ref = obs_y[::step]
+    else:
+        obs_X_ref = obs_X
+        obs_y_ref = obs_y
+
+    obs_sq = np.sum(obs_X_ref * obs_X_ref, axis=1)
+    imputed_vals = np.empty(len(miss_X), dtype=float)
+    chunk_size = 256
+    for start in range(0, len(miss_X), chunk_size):
+        end = min(start + chunk_size, len(miss_X))
+        block = miss_X[start:end]
+        block_sq = np.sum(block * block, axis=1, keepdims=True)
+        dists = block_sq + obs_sq[None, :] - 2.0 * (block @ obs_X_ref.T)
+        if k_eff == 1:
+            nearest = np.argmin(dists, axis=1)
+            imputed_vals[start:end] = obs_y_ref[nearest]
+        else:
+            part = np.argpartition(dists, kth=k_eff - 1, axis=1)[:, :k_eff]
+            imputed_vals[start:end] = np.median(obs_y_ref[part], axis=1)
+
+    result = target.copy()
+    result.loc[missing_mask] = imputed_vals
+    return result
+
+
+def _snapshot_metrics(frame: pd.DataFrame) -> dict[str, Any]:
+    rows = int(len(frame))
+    cols = int(len(frame.columns))
+    total_cells = rows * cols
+    missing_cells = int(frame.isna().sum().sum()) if total_cells else 0
+    completeness = round(((total_cells - missing_cells) / total_cells) * 100.0, 2) if total_cells else 100.0
+    exact_dups = int(frame.duplicated().sum()) if rows else 0
+    key_dups = 0
+    if rows >= 20:
+        for col in frame.columns:
+            if not _ID_COL_RE.search(str(col)):
+                continue
+            nn = frame[col].dropna()
+            if len(nn) >= 20:
+                nu = int(nn.nunique())
+                ratio = nu / len(nn)
+                if 0.90 <= ratio < 1.0:
+                    key_dups = max(key_dups, int(len(nn) - nu))
+    dup_rows = max(exact_dups, key_dups)
+    score = 100
+    score -= min(40, int((100.0 - completeness) * 1.5))
+    if dup_rows > 0:
+        score -= min(20, max(5, int((dup_rows / max(1, rows)) * 100)))
+    score = max(10, min(100, score))
+    return {
+        "row_count": rows,
+        "column_count": cols,
+        "missing_cells": missing_cells,
+        "completeness_percent": completeness,
+        "duplicate_rows": dup_rows,
+        "quality_score": score,
+    }
 
 
 def _best_numeric_correlation(
@@ -529,7 +632,7 @@ class PreprocessingAgent:
         return {
             "agent": self.agent_name,
             "version": self.version,
-            "mode": "diagnostic_only",
+            "mode": "human_in_the_loop",
             "dataset_structure": {
                 "row_count": row_count,
                 "column_count": col_count,
@@ -544,4 +647,186 @@ class PreprocessingAgent:
             },
             "summary_fr": summary_fr,
             "proposals": proposals,
+        }
+
+    def apply(
+        self,
+        frame: pd.DataFrame,
+        profile: Mapping[str, Any],
+        actions: Sequence[Mapping[str, Any]],
+    ) -> tuple[pd.DataFrame, dict[str, Any]]:
+        """Deterministically execute an explicitly user-approved preprocessing plan."""
+        before = _snapshot_metrics(frame)
+        df = frame.copy(deep=True)
+        cols_meta = profile.get("columns") or []
+        time_col = next(
+            (c["name"] for c in cols_meta if c.get("role") == "time" and c["name"] in df.columns),
+            None,
+        )
+
+        steps: list[dict[str, Any]] = []
+
+        for raw_act in actions:
+            method = str(raw_act.get("method") or "").strip()
+            col = raw_act.get("column")
+            col_name = str(col) if col is not None and str(col).strip() else None
+            if not method or method == "keep_as_is":
+                continue
+
+            rows_before = int(len(df))
+            cells_changed = 0
+            summary_fr = ""
+
+            if method == "drop_exact_duplicates":
+                df = df.drop_duplicates(keep="first").reset_index(drop=True)
+                removed = rows_before - int(len(df))
+                summary_fr = f"{removed} doublon(s) exact(s) supprimé(s)."
+
+            elif method in {"deduplicate_key_keep_first", "deduplicate_key_keep_last"} and col_name in df.columns:
+                keep_mode = "first" if method.endswith("first") else "last"
+                df = df.drop_duplicates(subset=[col_name], keep=keep_mode).reset_index(drop=True)
+                removed = rows_before - int(len(df))
+                summary_fr = f"{removed} doublon(s) supprimé(s) sur « {col_name} » (conservation : {keep_mode})."
+
+            elif method == "flag_duplicate_key" and col_name in df.columns:
+                flag_col = f"{col_name}_doublon"
+                df[flag_col] = df.duplicated(subset=[col_name], keep=False)
+                flagged = int(df[flag_col].sum())
+                cells_changed = flagged
+                summary_fr = f"Colonne drapeau « {flag_col} » ajoutée ({flagged} ligne(s) marquée(s))."
+
+            elif method == "impute_median" and col_name in df.columns:
+                series = pd.to_numeric(df[col_name], errors="coerce")
+                missing_n = int(series.isna().sum())
+                if missing_n > 0 and series.notna().any():
+                    med = float(series.median())
+                    df[col_name] = series.fillna(med)
+                    cells_changed = missing_n
+                    summary_fr = f"{missing_n} valeur(s) manquante(s) de « {col_name} » remplacée(s) par la médiane ({_fmt_fr(med)})."
+
+            elif method == "impute_mean" and col_name in df.columns:
+                series = pd.to_numeric(df[col_name], errors="coerce")
+                missing_n = int(series.isna().sum())
+                if missing_n > 0 and series.notna().any():
+                    mean_v = float(series.mean())
+                    df[col_name] = series.fillna(mean_v)
+                    cells_changed = missing_n
+                    summary_fr = f"{missing_n} valeur(s) manquante(s) de « {col_name} » remplacée(s) par la moyenne ({_fmt_fr(mean_v)})."
+
+            elif method == "linear_interpolation" and col_name in df.columns:
+                series = pd.to_numeric(df[col_name], errors="coerce")
+                missing_n = int(series.isna().sum())
+                if missing_n > 0 and series.notna().any():
+                    if time_col and time_col in df.columns:
+                        order = pd.to_datetime(df[time_col], errors="coerce").argsort(kind="mergesort")
+                        ordered_series = series.iloc[order].interpolate(method="linear").bfill().ffill()
+                        restored = pd.Series(index=df.index, dtype=float)
+                        restored.iloc[order] = ordered_series.to_numpy()
+                        df[col_name] = restored
+                    else:
+                        df[col_name] = series.interpolate(method="linear").bfill().ffill()
+                    cells_changed = missing_n
+                    summary_fr = f"{missing_n} valeur(s) manquante(s) de « {col_name} » reconstruite(s) par interpolation linéaire."
+
+            elif method == "knn_imputation" and col_name in df.columns:
+                missing_n = int(pd.to_numeric(df[col_name], errors="coerce").isna().sum())
+                if missing_n > 0:
+                    df[col_name] = _knn_impute_column(df, col_name, k=5)
+                    cells_changed = missing_n
+                    summary_fr = f"{missing_n} valeur(s) manquante(s) de « {col_name} » imputée(s) par KNN (k=5)."
+
+            elif method == "fill_unknown" and col_name in df.columns:
+                missing_n = int(df[col_name].isna().sum())
+                if missing_n > 0:
+                    df[col_name] = df[col_name].fillna("Non renseigné")
+                    cells_changed = missing_n
+                    summary_fr = f"{missing_n} cellule(s) vide(s) de « {col_name} » remplacée(s) par « Non renseigné »."
+
+            elif method == "impute_mode" and col_name in df.columns:
+                missing_n = int(df[col_name].isna().sum())
+                non_null = df[col_name].dropna()
+                if missing_n > 0 and not non_null.empty:
+                    mode_val = non_null.mode().iloc[0]
+                    df[col_name] = df[col_name].fillna(mode_val)
+                    cells_changed = missing_n
+                    summary_fr = f"{missing_n} cellule(s) vide(s) de « {col_name} » remplacée(s) par le mode (« {mode_val} »)."
+
+            elif method == "drop_rows" and col_name in df.columns:
+                df = df.dropna(subset=[col_name]).reset_index(drop=True)
+                removed = rows_before - int(len(df))
+                summary_fr = f"{removed} ligne(s) incomplète(s) supprimée(s) sur « {col_name} »."
+
+            elif method in {"flag_outliers", "winsorize_iqr", "drop_outliers"} and col_name in df.columns:
+                series = pd.to_numeric(df[col_name], errors="coerce")
+                nn = series.dropna()
+                if len(nn) >= 4:
+                    q1, q3 = float(nn.quantile(0.25)), float(nn.quantile(0.75))
+                    iqr = q3 - q1
+                    low_f, high_f = q1 - 1.5 * iqr, q3 + 1.5 * iqr
+                    out_mask = (series < low_f) | (series > high_f)
+                    out_n = int(out_mask.sum())
+                    if method == "flag_outliers":
+                        flag_col = f"{col_name}_outlier"
+                        df[flag_col] = out_mask.fillna(False)
+                        cells_changed = out_n
+                        summary_fr = f"Colonne drapeau « {flag_col} » ajoutée ({out_n} observation(s) extrême(s) marquée(s))."
+                    elif method == "winsorize_iqr":
+                        df[col_name] = series.clip(lower=low_f, upper=high_f)
+                        cells_changed = out_n
+                        summary_fr = f"{out_n} valeur(s) extrême(s) de « {col_name} » écrêtée(s) aux bornes [{_fmt_fr(low_f)} ; {_fmt_fr(high_f)}]."
+                    else:
+                        df = df.loc[~out_mask.fillna(False)].reset_index(drop=True)
+                        removed = rows_before - int(len(df))
+                        summary_fr = f"{removed} ligne(s) aberrante(s) exclue(s) sur « {col_name} »."
+
+            elif method in {"flag_zero_values", "replace_zero_with_median", "drop_zero_rows"} and col_name in df.columns:
+                series = pd.to_numeric(df[col_name], errors="coerce")
+                zero_mask = series == 0
+                zero_n = int(zero_mask.sum())
+                if zero_n > 0:
+                    if method == "flag_zero_values":
+                        flag_col = f"{col_name}_est_zero"
+                        df[flag_col] = zero_mask.fillna(False)
+                        cells_changed = zero_n
+                        summary_fr = f"Colonne drapeau « {flag_col} » ajoutée ({zero_n} ligne(s) à 0,00 signalée(s))."
+                    elif method == "replace_zero_with_median":
+                        pos = series[series > 0]
+                        if not pos.empty:
+                            med_pos = float(pos.median())
+                            df.loc[zero_mask, col_name] = med_pos
+                            cells_changed = zero_n
+                            summary_fr = f"{zero_n} valeur(s) à 0,00 dans « {col_name} » remplacée(s) par la médiane hors-zéro ({_fmt_fr(med_pos)})."
+                    else:
+                        df = df.loc[~zero_mask.fillna(False)].reset_index(drop=True)
+                        removed = rows_before - int(len(df))
+                        summary_fr = f"{removed} ligne(s) à 0,00 exclue(s) sur « {col_name} »."
+
+            if summary_fr:
+                steps.append(
+                    {
+                        "column": col_name,
+                        "method": method,
+                        "rows_before": rows_before,
+                        "rows_after": int(len(df)),
+                        "cells_changed": cells_changed,
+                        "summary_fr": summary_fr,
+                    }
+                )
+
+        after = _snapshot_metrics(df)
+        digest_input = json.dumps(
+            {"before": before, "after": after, "steps": steps},
+            sort_keys=True,
+            ensure_ascii=False,
+        ).encode("utf-8")
+        pipeline_hash = hashlib.sha256(digest_input).hexdigest()
+
+        return df, {
+            "agent": self.agent_name,
+            "version": self.version,
+            "pipeline_hash": pipeline_hash,
+            "before": before,
+            "after": after,
+            "steps": steps,
+            "applied_count": len(steps),
         }

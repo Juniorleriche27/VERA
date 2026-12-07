@@ -1,28 +1,37 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   AlertCircle,
   AlertTriangle,
+  ArrowRight,
   CheckCheck,
   CheckCircle2,
   Code2,
+  Download,
+  Fingerprint,
   Info,
   Loader2,
+  Play,
   RotateCcw,
   ShieldCheck,
+  Undo2,
   Wand2,
   XCircle,
 } from "lucide-react";
+import { triggerFileDownload } from "@/lib/notebook-export";
 import { readableError, veraApi } from "@/lib/vera-api";
 import type {
   DatasetUploadResponse,
+  PreprocessingApplyResponse,
   PreprocessingPlanResponse,
   PreprocessingProposal,
 } from "@/types/vera";
 
 interface PreparationTabProps {
   dataset: DatasetUploadResponse;
+  onDatasetUpdated?: (updated: DatasetUploadResponse) => Promise<void> | void;
+  onGoToOverview?: () => void;
   onSendPlanToNotebook?: (code: string) => void;
 }
 
@@ -102,15 +111,43 @@ function buildPythonForApprovedPlan(
 
 export function PreparationTab({
   dataset,
+  onDatasetUpdated,
+  onGoToOverview,
   onSendPlanToNotebook,
 }: PreparationTabProps) {
   const [plan, setPlan] = useState<PreprocessingPlanResponse | null>(null);
   const [loading, setLoading] = useState(true);
+  const [applying, setApplying] = useState(false);
+  const [restoring, setRestoring] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [decisions, setDecisions] = useState<Record<string, DecisionState>>({});
   const [selectedMethods, setSelectedMethods] = useState<Record<string, string>>(
     {}
   );
+  const [applyReport, setApplyReport] = useState<
+    PreprocessingApplyResponse["report"] | null
+  >(null);
+
+  const fetchPlan = useCallback(async () => {
+    setLoading(true);
+    try {
+      const res = await veraApi.getPreprocessingPlan(dataset.dataset_id);
+      setPlan(res);
+      setError(null);
+      const initMethods: Record<string, string> = {};
+      const initDecisions: Record<string, DecisionState> = {};
+      for (const p of res.proposals) {
+        initMethods[p.id] = p.recommended_method;
+        initDecisions[p.id] = "pending";
+      }
+      setSelectedMethods(initMethods);
+      setDecisions(initDecisions);
+    } catch (err: unknown) {
+      setError(readableError(err));
+    } finally {
+      setLoading(false);
+    }
+  }, [dataset.dataset_id]);
 
   useEffect(() => {
     let active = true;
@@ -140,6 +177,58 @@ export function PreparationTab({
       active = false;
     };
   }, [dataset.dataset_id, dataset.sheet_name]);
+
+  async function handleApplyApprovedPlan() {
+    if (!plan || applying) return;
+    const actions = plan.proposals
+      .filter((p) => decisions[p.id] === "approved")
+      .map((p) => ({
+        column: p.column,
+        method: selectedMethods[p.id] || p.recommended_method,
+      }));
+    if (actions.length === 0) return;
+
+    setApplying(true);
+    setError(null);
+    try {
+      const res = await veraApi.applyPreprocessingPlan(dataset.dataset_id, actions);
+      setApplyReport(res.report);
+      await onDatasetUpdated?.(res.dataset);
+      await fetchPlan();
+    } catch (err: unknown) {
+      setError(readableError(err));
+    } finally {
+      setApplying(false);
+    }
+  }
+
+  async function handleRestoreRaw() {
+    if (restoring) return;
+    setRestoring(true);
+    setError(null);
+    try {
+      const res = await veraApi.restorePreprocessingRaw(dataset.dataset_id);
+      setApplyReport(null);
+      await onDatasetUpdated?.(res.dataset);
+      await fetchPlan();
+    } catch (err: unknown) {
+      setError(readableError(err));
+    } finally {
+      setRestoring(false);
+    }
+  }
+
+  async function handleDownloadCleanedCsv() {
+    try {
+      const csv = await veraApi.getDatasetCsv(dataset.dataset_id);
+      const base = dataset.filename
+        .replace(/\.[^.]+$/, "")
+        .replace(/[^a-zA-Z0-9_-]+/g, "_");
+      triggerFileDownload(csv, `${base}_nettoye.csv`, "text/csv;charset=utf-8");
+    } catch (err: unknown) {
+      setError(readableError(err));
+    }
+  }
 
   const stats = useMemo(() => {
     const props = plan?.proposals || [];
@@ -198,8 +287,21 @@ export function PreparationTab({
             <div className="flex flex-wrap items-center gap-2">
               <span className="inline-flex items-center gap-1.5 rounded-full border border-blue-200 bg-blue-50 px-3 py-1 text-xs font-semibold text-[#1D4ED8]">
                 <ShieldCheck size={14} aria-hidden="true" />
-                <span>Diagnostic seul · Données brutes intactes</span>
+                <span>Validation humaine requise · Réversible</span>
               </span>
+              {(plan?.has_backup || applyReport?.has_backup) && (
+                <button
+                  type="button"
+                  disabled={restoring || applying}
+                  onClick={() => void handleRestoreRaw()}
+                  className="inline-flex min-h-[40px] items-center gap-1.5 rounded-lg border border-amber-300 bg-amber-50 px-3 text-xs font-semibold text-amber-900 transition hover:bg-amber-100 disabled:opacity-50 motion-reduce:transition-none"
+                >
+                  <Undo2 size={14} aria-hidden="true" />
+                  <span>
+                    {restoring ? "Restauration..." : "Revenir aux données brutes"}
+                  </span>
+                </button>
+              )}
               {plan && plan.proposals.length > 0 && (
                 <>
                   <button
@@ -291,6 +393,106 @@ export function PreparationTab({
             )}
           </div>
         </section>
+
+        {/* Before / After Verified Execution Report */}
+        {applyReport && (
+          <section className="card overflow-hidden border-emerald-300">
+            <div className="panel-header flex flex-wrap items-center justify-between gap-2 px-5 py-3.5">
+              <div className="flex items-center gap-2">
+                <CheckCircle2
+                  size={17}
+                  className="text-emerald-600"
+                  aria-hidden="true"
+                />
+                <h2 className="text-sm font-bold text-slate-950">
+                  Bilan Avant / Après vérifié ({applyReport.applied_count} action(s) appliquée(s))
+                </h2>
+              </div>
+              <span className="inline-flex items-center gap-1.5 font-mono-code text-[11px] font-medium text-slate-500">
+                <Fingerprint size={13} className="text-[#2563EB]" aria-hidden="true" />
+                SHA-256 : {applyReport.pipeline_hash.slice(0, 16)}
+              </span>
+            </div>
+
+            <div className="space-y-4 p-5">
+              <div className="grid grid-cols-2 gap-3.5 lg:grid-cols-4">
+                <div className="rounded-xl border border-emerald-200 bg-emerald-50/70 p-3.5">
+                  <p className="text-[11px] font-bold uppercase tracking-wider text-emerald-800">
+                    Score qualité
+                  </p>
+                  <p className="metric-value mt-1 flex items-center gap-1.5 text-lg font-bold text-emerald-950">
+                    <span>{applyReport.before.quality_score}</span>
+                    <ArrowRight size={14} aria-hidden="true" />
+                    <span>{applyReport.after.quality_score}/100</span>
+                  </p>
+                </div>
+                <div className="rounded-xl border border-slate-200 bg-slate-50/80 p-3.5">
+                  <p className="text-[11px] font-bold uppercase tracking-wider text-slate-600">
+                    Complétude
+                  </p>
+                  <p className="metric-value mt-1 flex items-center gap-1.5 text-lg font-bold text-slate-950">
+                    <span>{applyReport.before.completeness_percent}%</span>
+                    <ArrowRight size={14} aria-hidden="true" />
+                    <span>{applyReport.after.completeness_percent}%</span>
+                  </p>
+                </div>
+                <div className="rounded-xl border border-slate-200 bg-slate-50/80 p-3.5">
+                  <p className="text-[11px] font-bold uppercase tracking-wider text-slate-600">
+                    Doublons
+                  </p>
+                  <p className="metric-value mt-1 flex items-center gap-1.5 text-lg font-bold text-slate-950">
+                    <span>{applyReport.before.duplicate_rows}</span>
+                    <ArrowRight size={14} aria-hidden="true" />
+                    <span>{applyReport.after.duplicate_rows}</span>
+                  </p>
+                </div>
+                <div className="rounded-xl border border-slate-200 bg-slate-50/80 p-3.5">
+                  <p className="text-[11px] font-bold uppercase tracking-wider text-slate-600">
+                    Lignes / Colonnes
+                  </p>
+                  <p className="metric-value mt-1 text-base font-bold text-slate-950">
+                    {applyReport.after.row_count.toLocaleString("fr-FR")} ×{" "}
+                    {applyReport.after.column_count}
+                  </p>
+                </div>
+              </div>
+
+              <ul className="space-y-1.5 rounded-xl border border-slate-200/80 bg-slate-50/60 p-3.5 text-xs text-slate-800">
+                {applyReport.steps.map((s, idx) => (
+                  <li key={`${s.method}-${idx}`} className="flex items-start gap-2">
+                    <CheckCircle2
+                      size={14}
+                      className="mt-0.5 shrink-0 text-emerald-600"
+                      aria-hidden="true"
+                    />
+                    <span>{s.summary_fr}</span>
+                  </li>
+                ))}
+              </ul>
+
+              <div className="flex flex-wrap items-center gap-2.5">
+                <button
+                  type="button"
+                  onClick={() => void handleDownloadCleanedCsv()}
+                  className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl bg-emerald-600 px-4 text-xs font-bold text-white shadow-xs transition hover:bg-emerald-700 motion-reduce:transition-none"
+                >
+                  <Download size={14} aria-hidden="true" />
+                  <span>Télécharger le CSV nettoyé</span>
+                </button>
+                {onGoToOverview && (
+                  <button
+                    type="button"
+                    onClick={onGoToOverview}
+                    className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl border border-slate-300 bg-white px-4 text-xs font-bold text-slate-800 transition hover:border-[#2563EB] hover:text-[#1D4ED8] motion-reduce:transition-none"
+                  >
+                    <span>Voir la Vue d&apos;ensemble mise à jour</span>
+                    <ArrowRight size={14} aria-hidden="true" />
+                  </button>
+                )}
+              </div>
+            </div>
+          </section>
+        )}
 
         {/* Empty / Clean state */}
         {plan && !loading && plan.proposals.length === 0 && (
@@ -486,32 +688,56 @@ export function PreparationTab({
             <div className="flex flex-wrap items-center justify-between gap-3 bg-gradient-to-r from-[#EFF6FF] to-white px-5 py-4">
               <div>
                 <h2 className="text-sm font-bold text-slate-950">
-                  Plan validé : {stats.approved} action(s) approuvée(s) sur{" "}
+                  Plan prêt à exécuter : {stats.approved} action(s) approuvée(s) sur{" "}
                   {stats.total}
                 </h2>
                 <p className="mt-0.5 text-xs text-slate-600">
-                  Mode diagnostic actif : vos données brutes restent intactes. Vous pouvez
-                  générer le script Python reproductible correspondant dans le Notebook.
+                  Exécution 100 % déterministe avec sauvegarde automatique des données brutes
+                  (annulation en 1 clic à tout moment).
                 </p>
               </div>
-              {onSendPlanToNotebook && (
+              <div className="flex flex-wrap items-center gap-2">
+                {onSendPlanToNotebook && (
+                  <button
+                    type="button"
+                    disabled={applying}
+                    onClick={() =>
+                      onSendPlanToNotebook(
+                        buildPythonForApprovedPlan(
+                          plan.proposals,
+                          decisions,
+                          selectedMethods
+                        )
+                      )
+                    }
+                    className="inline-flex min-h-[44px] items-center gap-2 rounded-xl border border-slate-300 bg-white px-4 text-xs font-bold text-slate-800 transition hover:border-[#2563EB] hover:text-[#1D4ED8] disabled:opacity-50 motion-reduce:transition-none"
+                  >
+                    <Code2 size={15} aria-hidden="true" />
+                    <span>Voir en Python</span>
+                  </button>
+                )}
                 <button
                   type="button"
-                  onClick={() =>
-                    onSendPlanToNotebook(
-                      buildPythonForApprovedPlan(
-                        plan.proposals,
-                        decisions,
-                        selectedMethods
-                      )
-                    )
-                  }
-                  className="inline-flex min-h-[44px] items-center gap-2 rounded-xl bg-[#2563EB] px-4 text-xs font-bold text-white shadow-xs transition hover:bg-[#1D4ED8] motion-reduce:transition-none"
+                  disabled={applying}
+                  onClick={() => void handleApplyApprovedPlan()}
+                  className="inline-flex min-h-[44px] items-center gap-2 rounded-xl bg-gradient-to-r from-[#2563EB] to-[#1D4ED8] px-5 text-xs font-bold text-white shadow-[0_3px_10px_rgba(37,99,235,0.28)] transition hover:opacity-95 disabled:opacity-60 motion-reduce:transition-none"
                 >
-                  <Code2 size={15} aria-hidden="true" />
-                  <span>Ouvrir le plan approuvé dans le Notebook</span>
+                  {applying ? (
+                    <Loader2
+                      size={15}
+                      className="animate-spin motion-reduce:animate-none"
+                      aria-hidden="true"
+                    />
+                  ) : (
+                    <Play size={14} aria-hidden="true" />
+                  )}
+                  <span>
+                    {applying
+                      ? "Exécution en cours..."
+                      : `Appliquer le plan approuvé (${stats.approved})`}
+                  </span>
                 </button>
-              )}
+              </div>
             </div>
           </section>
         )}

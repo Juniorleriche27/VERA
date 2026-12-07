@@ -7,6 +7,7 @@ import type {
   DatasetOverviewResponse,
   DatasetPreview,
   DatasetUploadResponse,
+  PreprocessingApplyResponse,
   PreprocessingPlanResponse,
   StudioCatalogResponse,
   StudioRunResult,
@@ -227,6 +228,25 @@ export const veraApi = {
   getPreprocessingPlan: (datasetId: string) =>
     requestJson<PreprocessingPlanResponse>(
       `/v1/datasets/${encodeURIComponent(datasetId)}/preprocessing/plan`
+    ),
+
+  applyPreprocessingPlan: (
+    datasetId: string,
+    actions: { column: string | null; method: string }[]
+  ) =>
+    requestJson<PreprocessingApplyResponse>(
+      `/v1/datasets/${encodeURIComponent(datasetId)}/preprocessing/apply`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ actions }),
+      }
+    ),
+
+  restorePreprocessingRaw: (datasetId: string) =>
+    requestJson<{ restored: boolean; dataset: DatasetUploadResponse }>(
+      `/v1/datasets/${encodeURIComponent(datasetId)}/preprocessing/restore`,
+      { method: "POST" }
     ),
 
   runStudioTool: (

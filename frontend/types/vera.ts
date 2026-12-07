@@ -388,7 +388,8 @@ export interface PreprocessingProposal {
 export interface PreprocessingPlanResponse {
   agent: string;
   version: string;
-  mode: "diagnostic_only" | string;
+  mode: "diagnostic_only" | "human_in_the_loop" | string;
+  has_backup?: boolean;
   dataset_structure: {
     row_count: number;
     column_count: number;
@@ -403,4 +404,34 @@ export interface PreprocessingPlanResponse {
   };
   summary_fr: string;
   proposals: PreprocessingProposal[];
+}
+
+export interface PreprocessingSnapshot {
+  row_count: number;
+  column_count: number;
+  missing_cells: number;
+  completeness_percent: number;
+  duplicate_rows: number;
+  quality_score: number;
+}
+
+export interface PreprocessingApplyResponse {
+  dataset: DatasetUploadResponse;
+  report: {
+    agent: string;
+    version: string;
+    pipeline_hash: string;
+    has_backup?: boolean;
+    before: PreprocessingSnapshot;
+    after: PreprocessingSnapshot;
+    applied_count: number;
+    steps: {
+      column: string | null;
+      method: string;
+      rows_before: number;
+      rows_after: number;
+      cells_changed: number;
+      summary_fr: string;
+    }[];
+  };
 }

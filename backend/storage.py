@@ -27,6 +27,7 @@ class VeraStore:
         self._lock = Lock()
         self._memory_frames: dict[str, pd.DataFrame] = {}
         self._memory_raw_files: dict[str, bytes] = {}
+        self._memory_backups: dict[str, tuple[pd.DataFrame, dict[str, Any]]] = {}
 
         if not self._in_memory:
             Path(self.db_path).parent.mkdir(parents=True, exist_ok=True)
@@ -184,6 +185,50 @@ class VeraStore:
                 return xlsx_path.read_bytes()
         return None
 
+    def save_raw_backup_if_missing(
+        self,
+        dataset_id: str,
+        frame: pd.DataFrame,
+        profile: dict[str, Any],
+    ) -> None:
+        if self.has_raw_backup(dataset_id):
+            return
+        if self._in_memory:
+            self._memory_backups[dataset_id] = (frame.copy(deep=True), json.loads(json.dumps(profile)))
+        else:
+            raw_csv = self.data_dir / f"{dataset_id}.raw.csv"
+            raw_meta = self.data_dir / f"{dataset_id}.raw.profile.json"
+            frame.to_csv(raw_csv, index=False)
+            raw_meta.write_text(json.dumps(profile, ensure_ascii=False), encoding="utf-8")
+
+    def has_raw_backup(self, dataset_id: str) -> bool:
+        if self._in_memory:
+            return dataset_id in self._memory_backups
+        return (self.data_dir / f"{dataset_id}.raw.csv").exists()
+
+    def restore_raw_backup(self, dataset_id: str) -> tuple[pd.DataFrame, dict[str, Any]] | None:
+        if self._in_memory:
+            item = self._memory_backups.pop(dataset_id, None)
+            if item is None:
+                return None
+            return item[0].copy(deep=True), json.loads(json.dumps(item[1]))
+        raw_csv = self.data_dir / f"{dataset_id}.raw.csv"
+        raw_meta = self.data_dir / f"{dataset_id}.raw.profile.json"
+        if not raw_csv.exists():
+            return None
+        loaded = pd.read_csv(raw_csv)
+        profile = json.loads(raw_meta.read_text(encoding="utf-8")) if raw_meta.exists() else {}
+        for col in profile.get("columns", ()):
+            if col.get("role") == "time" and col.get("name") in loaded.columns:
+                loaded[col["name"]] = pd.to_datetime(loaded[col["name"]], errors="coerce")
+        try:
+            frame = prepare_dataset(loaded).frame
+        except Exception:
+            frame = loaded
+        raw_csv.unlink(missing_ok=True)
+        raw_meta.unlink(missing_ok=True)
+        return frame, profile
+
     def get_dataset(self, dataset_id: str) -> dict[str, Any] | None:
         with self._lock:
             row = self._conn.execute(
@@ -269,10 +314,14 @@ class VeraStore:
             self._conn.commit()
         self._memory_frames.pop(dataset_id, None)
         self._memory_raw_files.pop(dataset_id, None)
+        self._memory_backups.pop(dataset_id, None)
         if row["data_path"]:
             try:
                 Path(row["data_path"]).unlink(missing_ok=True)
-                (Path(row["data_path"]).parent / f"{dataset_id}.xlsx").unlink(missing_ok=True)
+                parent = Path(row["data_path"]).parent
+                (parent / f"{dataset_id}.xlsx").unlink(missing_ok=True)
+                (parent / f"{dataset_id}.raw.csv").unlink(missing_ok=True)
+                (parent / f"{dataset_id}.raw.profile.json").unlink(missing_ok=True)
             except OSError:
                 pass
         return True

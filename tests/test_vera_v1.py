@@ -486,11 +486,28 @@ def test_preprocessing_agent_proposes_median_knn_interpolation_and_key_dedup():
     up_ts = client.post("/v1/datasets/upload", files={"file": ("pib.csv", ts_csv, "text/csv")})
     assert up_ts.status_code == 201
     plan_ts = client.get(f"/v1/datasets/{up_ts.json()['dataset_id']}/preprocessing/plan").json()
-    assert plan_ts["mode"] == "diagnostic_only"
+    assert plan_ts["mode"] == "human_in_the_loop"
     pib_prop = next(p for p in plan_ts["proposals"] if p["column"] == "pib_milliards")
     assert pib_prop["recommended_method"] == "linear_interpolation"
     opt_keys = {o["key"] for o in pib_prop["options"]}
     assert {"impute_median", "knn_imputation", "linear_interpolation", "impute_mean"} <= opt_keys
+
+    # Apply linear interpolation and verify Before -> After + Restore
+    ts_did = up_ts.json()["dataset_id"]
+    applied_ts = client.post(
+        f"/v1/datasets/{ts_did}/preprocessing/apply",
+        json={"actions": [{"column": "pib_milliards", "method": "linear_interpolation"}]},
+    )
+    assert applied_ts.status_code == 200, applied_ts.text
+    rep_ts = applied_ts.json()["report"]
+    assert rep_ts["before"]["missing_cells"] == 1
+    assert rep_ts["after"]["missing_cells"] == 0
+    assert rep_ts["has_backup"] is True
+    assert len(rep_ts["pipeline_hash"]) == 64
+
+    restored_ts = client.post(f"/v1/datasets/{ts_did}/preprocessing/restore")
+    assert restored_ts.status_code == 200
+    assert restored_ts.json()["restored"] is True
 
     # 2. Transactional dataset with duplicate ID & skewed missing measure -> recommends median + key dedup
     rows = ["ID_Commande,Catégorie,Montant_Net"]
@@ -501,10 +518,29 @@ def test_preprocessing_agent_proposes_median_knn_interpolation_and_key_dedup():
     tx_csv = "\n".join(rows).encode("utf-8")
     up_tx = client.post("/v1/datasets/upload", files={"file": ("tx.csv", tx_csv, "text/csv")})
     assert up_tx.status_code == 201
-    plan_tx = client.get(f"/v1/datasets/{up_tx.json()['dataset_id']}/preprocessing/plan").json()
+    tx_did = up_tx.json()["dataset_id"]
+    plan_tx = client.get(f"/v1/datasets/{tx_did}/preprocessing/plan").json()
     by_cat = {p["category"]: p for p in plan_tx["proposals"]}
     assert "duplicates" in by_cat
     assert by_cat["duplicates"]["column"] == "ID_Commande"
     assert by_cat["missing_numeric"]["recommended_method"] == "impute_median"
+
+    # Execute approved dedup + median imputation
+    applied_tx = client.post(
+        f"/v1/datasets/{tx_did}/preprocessing/apply",
+        json={
+            "actions": [
+                {"column": "ID_Commande", "method": "deduplicate_key_keep_first"},
+                {"column": "Montant_Net", "method": "impute_median"},
+            ]
+        },
+    )
+    assert applied_tx.status_code == 200, applied_tx.text
+    rep_tx = applied_tx.json()["report"]
+    assert rep_tx["before"]["row_count"] == 25
+    assert rep_tx["after"]["row_count"] == 24
+    assert rep_tx["after"]["duplicate_rows"] == 0
+    assert rep_tx["after"]["missing_cells"] == 0
+    assert rep_tx["after"]["quality_score"] == 100
 
 

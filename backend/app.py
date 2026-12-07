@@ -70,6 +70,15 @@ class UpdateColumnRolesRequest(BaseModel):
     roles: dict[str, Literal["measure", "time", "dimension", "ignore"]] = Field(default_factory=dict)
 
 
+class PreprocessingActionItem(BaseModel):
+    column: str | None = None
+    method: str = Field(min_length=1)
+
+
+class ApplyPreprocessingRequest(BaseModel):
+    actions: list[PreprocessingActionItem] = Field(default_factory=list)
+
+
 class StudioRunRequest(BaseModel):
     tool: str = Field(min_length=1)
     bindings: dict[str, Any] = Field(default_factory=dict)
@@ -681,7 +690,109 @@ def create_app(
         ident = identity_verifier.resolve(request, require_auth=False)
         record = _get_dataset_record(dataset_id, owner_id=ident.user_id)
         agent = PreprocessingAgent()
-        return agent.diagnose(record["frame"], record["profile"])
+        plan = agent.diagnose(record["frame"], record["profile"])
+        plan["has_backup"] = store.has_raw_backup(dataset_id)
+        return plan
+
+    @app.post("/v1/datasets/{dataset_id}/preprocessing/apply")
+    def apply_dataset_preprocessing(
+        dataset_id: str,
+        payload: ApplyPreprocessingRequest,
+        request: Request,
+    ) -> dict[str, Any]:
+        ident = identity_verifier.resolve(request, require_auth=True)
+        existing = _get_dataset_record(dataset_id, owner_id=ident.user_id)
+        if not payload.actions:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Aucune action approuvée à exécuter.",
+            )
+        store.save_raw_backup_if_missing(dataset_id, existing["frame"], existing["profile"])
+        agent = PreprocessingAgent()
+        cleaned_frame, report = agent.apply(
+            existing["frame"],
+            existing["profile"],
+            [a.model_dump() for a in payload.actions],
+        )
+        new_profile = _safe_dataset_profile(cleaned_frame)
+        # Preserve any manual 'ignore' role overrides set by the analyst
+        ignored = {
+            c["name"]
+            for c in existing["profile"].get("columns", ())
+            if c.get("role") == "ignore"
+        }
+        for col_meta in new_profile["columns"]:
+            if col_meta["name"] in ignored:
+                col_meta["role"] = "ignore"
+
+        record = store.save_dataset(
+            dataset_id=dataset_id,
+            owner_id=existing["owner_id"],
+            filename=existing["filename"],
+            source_type=existing["source_type"],
+            source_url=existing.get("source_url"),
+            is_demo=bool(existing.get("is_demo", False)),
+            frame=cleaned_frame,
+            profile=new_profile,
+            warnings=existing.get("warnings") or (),
+            sheet_name=existing.get("sheet_name"),
+            sheets=existing.get("sheets") or (),
+        )
+        app.state.datasets[dataset_id] = record
+        report["has_backup"] = store.has_raw_backup(dataset_id)
+        return {
+            "dataset": {
+                "dataset_id": record["dataset_id"],
+                "filename": record["filename"],
+                "source_type": record["source_type"],
+                "sheet_name": record.get("sheet_name"),
+                "sheets": record.get("sheets") or [],
+                "warnings": record.get("warnings") or [],
+                "profile": record["profile"],
+                "updated_at": record["updated_at"],
+            },
+            "report": report,
+        }
+
+    @app.post("/v1/datasets/{dataset_id}/preprocessing/restore")
+    def restore_dataset_preprocessing(dataset_id: str, request: Request) -> dict[str, Any]:
+        ident = identity_verifier.resolve(request, require_auth=True)
+        existing = _get_dataset_record(dataset_id, owner_id=ident.user_id)
+        restored = store.restore_raw_backup(dataset_id)
+        if restored is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Aucune sauvegarde brute disponible pour ce jeu de données.",
+            )
+        raw_frame, raw_profile = restored
+        profile = raw_profile if raw_profile.get("columns") else _safe_dataset_profile(raw_frame)
+        record = store.save_dataset(
+            dataset_id=dataset_id,
+            owner_id=existing["owner_id"],
+            filename=existing["filename"],
+            source_type=existing["source_type"],
+            source_url=existing.get("source_url"),
+            is_demo=bool(existing.get("is_demo", False)),
+            frame=raw_frame,
+            profile=profile,
+            warnings=existing.get("warnings") or (),
+            sheet_name=existing.get("sheet_name"),
+            sheets=existing.get("sheets") or (),
+        )
+        app.state.datasets[dataset_id] = record
+        return {
+            "restored": True,
+            "dataset": {
+                "dataset_id": record["dataset_id"],
+                "filename": record["filename"],
+                "source_type": record["source_type"],
+                "sheet_name": record.get("sheet_name"),
+                "sheets": record.get("sheets") or [],
+                "warnings": record.get("warnings") or [],
+                "profile": record["profile"],
+                "updated_at": record["updated_at"],
+            },
+        }
 
     @app.get("/v1/studio/catalog")
     def studio_catalog() -> dict[str, Any]:

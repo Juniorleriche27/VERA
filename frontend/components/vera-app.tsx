@@ -470,6 +470,11 @@ export function VeraApp() {
               <PreparationTab
                 key={`${dataset.dataset_id}:${dataset.sheet_name || "default"}`}
                 dataset={dataset}
+                onDatasetUpdated={async (updated) => {
+                  setDataset(updated);
+                  await fetchOverview(updated.dataset_id);
+                }}
+                onGoToOverview={() => setTab("overview")}
                 onSendPlanToNotebook={(code) => {
                   setPendingNotebookSnippet({ id: String(Date.now()), code });
                   setTab("notebook");
