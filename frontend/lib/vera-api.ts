@@ -152,10 +152,26 @@ export const veraApi = {
     );
   },
 
-  getDatasetCsv: async (datasetId: string): Promise<string> => {
+  getDatasetCsv: async (
+    datasetId: string,
+    opts?: {
+      filters?: Record<string, string>;
+      time_column?: string;
+      date_from?: string;
+      date_to?: string;
+    }
+  ): Promise<string> => {
+    const params = new URLSearchParams();
+    if (opts?.filters && Object.keys(opts.filters).length > 0) {
+      params.set("filters", JSON.stringify(opts.filters));
+    }
+    if (opts?.time_column) params.set("time_column", opts.time_column);
+    if (opts?.date_from) params.set("date_from", opts.date_from);
+    if (opts?.date_to) params.set("date_to", opts.date_to);
+    const qs = params.toString() ? `?${params.toString()}` : "";
     const headers = await authHeaders();
     const response = await fetch(
-      `${API_BASE_URL}/v1/datasets/${encodeURIComponent(datasetId)}/csv`,
+      `${API_BASE_URL}/v1/datasets/${encodeURIComponent(datasetId)}/csv${qs}`,
       { headers }
     );
     if (!response.ok) {
@@ -224,6 +240,17 @@ export const veraApi = {
 
   getAnalysis: (analysisId: string) =>
     requestJson<AnalysisResponse>(`/analyses/${encodeURIComponent(analysisId)}`),
+
+  listAnalyses: (datasetId: string) =>
+    requestJson<{
+      analyses: {
+        analysis_id: string;
+        dataset_id: string;
+        question: string;
+        succeeded: boolean;
+        created_at: string;
+      }[];
+    }>(`/v1/analyses?dataset_id=${encodeURIComponent(datasetId)}`),
 
   streamAnalysis: async (
     datasetId: string,

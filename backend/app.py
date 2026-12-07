@@ -534,10 +534,46 @@ def create_app(
         return build_dataset_preview(record["frame"], max_rows=limit, offset=offset)
 
     @app.get("/v1/datasets/{dataset_id}/csv")
-    def dataset_csv(dataset_id: str, request: Request) -> Response:
+    def dataset_csv(
+        dataset_id: str,
+        request: Request,
+        filters: str | None = Query(default=None),
+        time_column: str | None = Query(default=None),
+        date_from: str | None = Query(default=None),
+        date_to: str | None = Query(default=None),
+    ) -> Response:
         ident = identity_verifier.resolve(request, require_auth=False)
         record = _get_dataset_record(dataset_id, owner_id=ident.user_id)
-        csv_text = record["frame"].to_csv(index=False)
+        frame = record["frame"]
+        if filters:
+            try:
+                parsed = json.loads(filters)
+                if isinstance(parsed, dict):
+                    for col, val in parsed.items():
+                        if col in frame.columns and val is not None and str(val).strip() != "":
+                            frame = frame[frame[col].astype(str) == str(val).strip()]
+            except json.JSONDecodeError:
+                pass
+        if (date_from or date_to) and not frame.empty:
+            t_col = time_column if time_column in frame.columns else next(
+                (c["name"] for c in record["profile"].get("columns", []) if c.get("role") == "time"),
+                None,
+            )
+            if t_col and t_col in frame.columns:
+                ts_s = pd.to_datetime(frame[t_col], errors="coerce")
+                mask = ts_s.notna()
+                if date_from:
+                    try:
+                        mask &= ts_s >= pd.Timestamp(date_from)
+                    except Exception:
+                        pass
+                if date_to:
+                    try:
+                        mask &= ts_s <= pd.Timestamp(date_to)
+                    except Exception:
+                        pass
+                frame = frame[mask]
+        csv_text = frame.to_csv(index=False)
         return Response(
             content=csv_text,
             media_type="text/csv; charset=utf-8",
@@ -551,7 +587,7 @@ def create_app(
         metric_column: str | None = Query(default=None),
         time_column: str | None = Query(default=None),
         group_column: str | None = Query(default=None),
-        granularity: str = Query(default="day"),
+        granularity: str = Query(default="auto"),
         filters: str | None = Query(default=None),
         date_from: str | None = Query(default=None),
         date_to: str | None = Query(default=None),

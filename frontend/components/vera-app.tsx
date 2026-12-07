@@ -67,6 +67,10 @@ export function VeraApp() {
   const [studioResult, setStudioResult] = useState<StudioRunResult | null>(
     null
   );
+  const [pendingNotebookSnippet, setPendingNotebookSnippet] = useState<{
+    id: string;
+    code: string;
+  } | null>(null);
 
   useEffect(() => {
     let active = true;
@@ -118,6 +122,27 @@ export function VeraApp() {
     []
   );
 
+  const loadSavedTurns = useCallback(async (datasetId: string) => {
+    try {
+      const { analyses } = await veraApi.listAnalyses(datasetId);
+      const recentSucceeded = analyses.filter((a) => a.succeeded).slice(0, 5).reverse();
+      if (recentSucceeded.length === 0) return;
+      const fullList = await Promise.all(
+        recentSucceeded.map((item) => veraApi.getAnalysis(item.analysis_id))
+      );
+      setTurns(
+        fullList.map((analysis) => ({
+          id: analysis.analysis_id,
+          question: analysis.question,
+          pending: false,
+          analysis,
+        }))
+      );
+    } catch {
+      // ignore history load error
+    }
+  }, []);
+
   const openDataset = useCallback(
     async (loaded: DatasetUploadResponse) => {
       setDataset(loaded);
@@ -128,6 +153,7 @@ export function VeraApp() {
       setStudioError(null);
       setTab("overview");
       await fetchOverview(loaded.dataset_id);
+      void loadSavedTurns(loaded.dataset_id);
       try {
         const rec = await veraApi.listDatasets();
         setRecentDatasets(rec.datasets);
@@ -135,7 +161,7 @@ export function VeraApp() {
         // ignore list refresh failure
       }
     },
-    [fetchOverview]
+    [fetchOverview, loadSavedTurns]
   );
 
   async function handleUploadFile(file: File) {
@@ -230,6 +256,7 @@ export function VeraApp() {
       setQuestion("");
       setStudioResult(null);
       setTab("overview");
+      void loadSavedTurns(item.dataset_id);
     } catch (err) {
       setImportError(readableError(err));
     } finally {
@@ -472,6 +499,8 @@ export function VeraApp() {
                 key={`${dataset.dataset_id}:${dataset.sheet_name || "default"}`}
                 dataset={dataset}
                 overview={overview}
+                pendingSnippet={pendingNotebookSnippet}
+                onConsumeSnippet={() => setPendingNotebookSnippet(null)}
               />
             )}
 
@@ -490,6 +519,10 @@ export function VeraApp() {
                     switchingSheet={switchingSheet}
                     onSwitchSheet={(s) => void handleSwitchExcelSheet(s)}
                     onUpdateColumnRoles={(r) => void handleUpdateColumnRoles(r)}
+                    onOpenCleaningInNotebook={(code) => {
+                      setPendingNotebookSnippet({ id: String(Date.now()), code });
+                      setTab("notebook");
+                    }}
                     onSelectColumns={(next) =>
                       void fetchOverview(dataset.dataset_id, next)
                     }

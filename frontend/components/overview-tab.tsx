@@ -7,12 +7,15 @@ import {
   CheckCircle2,
   ChevronLeft,
   ChevronRight,
+  Code2,
   Database,
+  Download,
   FileSpreadsheet,
   Filter,
   Info,
   Loader2,
   Maximize2,
+  Printer,
   RotateCcw,
   Search,
   ShieldCheck,
@@ -22,6 +25,7 @@ import {
   X,
 } from "lucide-react";
 import { veraApi } from "@/lib/vera-api";
+import { triggerFileDownload } from "@/lib/notebook-export";
 import {
   Area,
   Bar,
@@ -100,6 +104,7 @@ interface OverviewTabProps {
   onUpdateColumnRoles?: (
     roles: Record<string, "measure" | "time" | "dimension" | "ignore">
   ) => void;
+  onOpenCleaningInNotebook?: (code: string) => void;
   onSelectColumns: (next: {
     metric_column?: string;
     time_column?: string;
@@ -126,6 +131,7 @@ export function OverviewTab({
   switchingSheet = false,
   onSwitchSheet,
   onUpdateColumnRoles,
+  onOpenCleaningInNotebook,
   onSelectColumns,
   onAskSuggested,
 }: OverviewTabProps) {
@@ -147,6 +153,7 @@ export function OverviewTab({
   const [fsQuery, setFsQuery] = useState("");
   const [showFilters, setShowFilters] = useState(false);
   const [showColumnManager, setShowColumnManager] = useState(false);
+  const [csvDownloading, setCsvDownloading] = useState(false);
   const [draftRoles, setDraftRoles] = useState<
     Record<string, "measure" | "time" | "dimension" | "ignore">
   >({});
@@ -209,6 +216,56 @@ export function OverviewTab({
           ? overrides.date_to || undefined
           : currentDateTo || undefined,
     });
+  }
+
+  async function handleDownloadFilteredCsv() {
+    if (!datasetId || csvDownloading) return;
+    setCsvDownloading(true);
+    try {
+      const csv = await veraApi.getDatasetCsv(datasetId, {
+        filters: activeFilters,
+        time_column: selected.time_column || undefined,
+        date_from: currentDateFrom || undefined,
+        date_to: currentDateTo || undefined,
+      });
+      const base = (datasetName || "donnees")
+        .replace(/\.[^.]+$/, "")
+        .replace(/[^a-zA-Z0-9_-]+/g, "_");
+      const suffix = hasActiveFilters ? "_filtre" : "";
+      triggerFileDownload(csv, `${base}${suffix}.csv`, "text/csv;charset=utf-8");
+    } finally {
+      setCsvDownloading(false);
+    }
+  }
+
+  function handleOpenCleaningNotebook() {
+    if (!onOpenCleaningInNotebook) return;
+    const lines: string[] = [
+      `# Nettoyage automatique généré par VERA (Santé : ${quality.score}/100)`,
+      `df_clean = df.copy()`,
+    ];
+    if (quality.duplicate_rows > 0) {
+      if (quality.duplicate_column) {
+        lines.push(
+          `# Supprimer les ${quality.duplicate_rows} doublon(s) sur '${quality.duplicate_column}'`,
+          `df_clean = df_clean.drop_duplicates(subset=[${JSON.stringify(quality.duplicate_column)}], keep="first")`
+        );
+      } else {
+        lines.push(
+          `# Supprimer les ${quality.duplicate_rows} ligne(s) dupliquée(s)`,
+          `df_clean = df_clean.drop_duplicates()`
+        );
+      }
+    }
+    if (quality.missing_columns.length > 0) {
+      lines.push(`# Aperçu des valeurs manquantes restantes`);
+      lines.push(`print(df_clean.isna().sum()[df_clean.isna().sum() > 0])`);
+    }
+    lines.push(
+      `print(f"Avant : {len(df):,} lignes -> Après nettoyage : {len(df_clean):,} lignes")`,
+      `df_clean.head(8)`
+    );
+    onOpenCleaningInNotebook(lines.join("\n"));
   }
 
   function openColumnManager() {
@@ -576,6 +633,16 @@ export function OverviewTab({
                 <span>Colonnes</span>
               </button>
             )}
+
+            <button
+              type="button"
+              onClick={() => window.print()}
+              aria-label="Exporter la Vue d'ensemble en PDF"
+              className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3.5 text-xs font-semibold text-slate-700 transition hover:border-blue-300 hover:text-[#1D4ED8] motion-reduce:transition-none"
+            >
+              <Printer size={14} aria-hidden="true" />
+              <span>PDF</span>
+            </button>
           </div>
         </div>
 
@@ -1092,6 +1159,18 @@ export function OverviewTab({
                 ))}
               </div>
             )}
+
+            {(quality.duplicate_rows > 0 || quality.missing_cells > 0) &&
+              onOpenCleaningInNotebook && (
+                <button
+                  type="button"
+                  onClick={handleOpenCleaningNotebook}
+                  className="no-print mt-3.5 inline-flex min-h-[44px] w-full items-center justify-center gap-2 rounded-xl border border-blue-200/80 bg-blue-50/50 px-3.5 text-xs font-semibold text-[#1D4ED8] transition hover:border-blue-300 hover:bg-blue-50 motion-reduce:transition-none"
+                >
+                  <Code2 size={14} aria-hidden="true" />
+                  <span>Corriger dans le Notebook</span>
+                </button>
+              )}
           </section>
 
           {overview.suggested_questions.length > 0 && (
@@ -1124,15 +1203,29 @@ export function OverviewTab({
             Aperçu ({preview.shown_rows} lignes sur{" "}
             {preview.total_rows.toLocaleString("fr-FR")})
           </h2>
-          <button
-            type="button"
-            onClick={openFullscreenPreview}
-            aria-label="Agrandir l'aperçu du tableau en plein écran"
-            className="no-print inline-flex min-h-[44px] items-center gap-1.5 rounded-xl border border-slate-200/90 bg-white px-3.5 text-xs font-semibold text-slate-700 transition hover:border-blue-300 hover:bg-blue-50/50 hover:text-[#1D4ED8] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1D4ED8] motion-reduce:transition-none"
-          >
-            <Maximize2 size={14} aria-hidden="true" />
-            <span>Plein écran</span>
-          </button>
+          <div className="no-print flex items-center gap-2">
+            {datasetId && (
+              <button
+                type="button"
+                disabled={csvDownloading}
+                onClick={() => void handleDownloadFilteredCsv()}
+                aria-label="Télécharger les données au format CSV"
+                className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl border border-slate-200/90 bg-white px-3.5 text-xs font-semibold text-slate-700 transition hover:border-emerald-300 hover:bg-emerald-50/50 hover:text-emerald-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1D4ED8] disabled:opacity-50 motion-reduce:transition-none"
+              >
+                <Download size={14} aria-hidden="true" />
+                <span>{hasActiveFilters ? "CSV filtré" : "CSV"}</span>
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={openFullscreenPreview}
+              aria-label="Agrandir l'aperçu du tableau en plein écran"
+              className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl border border-slate-200/90 bg-white px-3.5 text-xs font-semibold text-slate-700 transition hover:border-blue-300 hover:bg-blue-50/50 hover:text-[#1D4ED8] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1D4ED8] motion-reduce:transition-none"
+            >
+              <Maximize2 size={14} aria-hidden="true" />
+              <span>Plein écran</span>
+            </button>
+          </div>
         </div>
         <div className="overflow-x-auto">
           <table className="min-w-full divide-y divide-slate-100 text-left text-xs">

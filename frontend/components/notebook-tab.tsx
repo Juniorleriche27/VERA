@@ -13,6 +13,7 @@ import {
   FileCode2,
   FileText,
   Loader2,
+  Pencil,
   Play,
   PlayCircle,
   Plus,
@@ -40,6 +41,73 @@ import type { DatasetOverviewResponse, DatasetUploadResponse } from "@/types/ver
 interface NotebookTabProps {
   dataset: DatasetUploadResponse;
   overview: DatasetOverviewResponse;
+  pendingSnippet?: { id: string; code: string } | null;
+  onConsumeSnippet?: () => void;
+}
+
+function renderInlineMarkdown(text: string): React.ReactNode[] {
+  const parts = text.split(/(\*\*[^*]+\*\*|`[^`]+`)/g);
+  return parts.map((part, i) => {
+    if (part.startsWith("**") && part.endsWith("**") && part.length > 4) {
+      return (
+        <strong key={i} className="font-semibold text-slate-950">
+          {part.slice(2, -2)}
+        </strong>
+      );
+    }
+    if (part.startsWith("`") && part.endsWith("`") && part.length > 2) {
+      return (
+        <code
+          key={i}
+          className="font-mono-code rounded bg-slate-100 px-1.5 py-0.5 text-[12px] text-[#1D4ED8]"
+        >
+          {part.slice(1, -1)}
+        </code>
+      );
+    }
+    return <span key={i}>{part}</span>;
+  });
+}
+
+function MarkdownCellPreview({ source }: { source: string }) {
+  const lines = (source || "").split("\n");
+  return (
+    <div className="space-y-1.5 px-4 py-3.5 text-sm leading-relaxed text-slate-700">
+      {lines.map((line, idx) => {
+        const trimmed = line.trim();
+        if (!trimmed) return <div key={idx} className="h-1.5" />;
+        if (trimmed.startsWith("### ")) {
+          return (
+            <h3 key={idx} className="text-sm font-bold text-slate-900">
+              {renderInlineMarkdown(trimmed.slice(4))}
+            </h3>
+          );
+        }
+        if (trimmed.startsWith("## ")) {
+          return (
+            <h2 key={idx} className="text-base font-bold text-slate-950">
+              {renderInlineMarkdown(trimmed.slice(3))}
+            </h2>
+          );
+        }
+        if (trimmed.startsWith("# ")) {
+          return (
+            <h1 key={idx} className="text-lg font-bold tracking-tight text-slate-950">
+              {renderInlineMarkdown(trimmed.slice(2))}
+            </h1>
+          );
+        }
+        if (trimmed.startsWith("- ") || trimmed.startsWith("* ")) {
+          return (
+            <p key={idx} className="pl-3">
+              • {renderInlineMarkdown(trimmed.slice(2))}
+            </p>
+          );
+        }
+        return <p key={idx}>{renderInlineMarkdown(line)}</p>;
+      })}
+    </div>
+  );
 }
 
 function formatDuration(ms: number): string {
@@ -157,35 +225,65 @@ function buildStarterCells(
   return cells;
 }
 
-export function NotebookTab({ dataset, overview }: NotebookTabProps) {
+export function NotebookTab({
+  dataset,
+  overview,
+  pendingSnippet,
+  onConsumeSnippet,
+}: NotebookTabProps) {
   const storageKey = `vera_nb_v1_${dataset.dataset_id}_${dataset.sheet_name || "default"}`;
 
   const [cells, setCells] = useState<NotebookCell[]>(() => {
-    if (typeof window !== "undefined") {
-      try {
-        const saved = window.localStorage.getItem(storageKey);
-        if (saved) {
-          const parsed = JSON.parse(saved) as {
-            id: string;
-            language: NotebookCellLanguage;
-            code: string;
-          }[];
-          if (Array.isArray(parsed) && parsed.length > 0) {
-            return parsed.map((c) => ({
-              id: c.id || makeCellId(),
-              language: c.language || "python",
-              code: c.code || "",
-              executionCount: null,
-              output: null,
-            }));
+    const base: NotebookCell[] = (() => {
+      if (typeof window !== "undefined") {
+        try {
+          const saved = window.localStorage.getItem(storageKey);
+          if (saved) {
+            const parsed = JSON.parse(saved) as {
+              id: string;
+              language: NotebookCellLanguage;
+              code: string;
+            }[];
+            if (Array.isArray(parsed) && parsed.length > 0) {
+              return parsed.map((c) => ({
+                id: c.id || makeCellId(),
+                language: c.language || "python",
+                code: c.code || "",
+                executionCount: null,
+                output: null,
+              }));
+            }
           }
+        } catch {
+          // ignore storage errors
         }
-      } catch {
-        // ignore storage errors
       }
+      return buildStarterCells(dataset, overview);
+    })();
+    if (pendingSnippet?.code) {
+      return [
+        ...base,
+        {
+          id: makeCellId(),
+          language: "python",
+          code: pendingSnippet.code,
+          executionCount: null,
+          output: null,
+        },
+      ];
     }
-    return buildStarterCells(dataset, overview);
+    return base;
   });
+
+  const [activeCellId, setActiveCellId] = useState<string | null>(null);
+  const [editingMarkdownId, setEditingMarkdownId] = useState<string | null>(null);
+  const textareaMapRef = useRef<Record<string, HTMLTextAreaElement | null>>({});
+
+  useEffect(() => {
+    if (pendingSnippet?.code) {
+      onConsumeSnippet?.();
+    }
+  }, [pendingSnippet, onConsumeSnippet]);
 
   const [kernelState, setKernelState] = useState<
     "idle" | "loading" | "ready" | "running" | "error"
@@ -431,6 +529,33 @@ export function NotebookTab({ dataset, overview }: NotebookTabProps) {
     setCells((prev) => (prev.length > 1 ? prev.filter((c) => c.id !== cellId) : prev));
   }
 
+  function insertColumnIntoActiveCell(colName: string) {
+    const targetCell =
+      cells.find((c) => c.id === activeCellId && c.language !== "markdown") ||
+      cells.find((c) => c.language !== "markdown");
+    if (!targetCell) return;
+    const token =
+      targetCell.language === "sql"
+        ? `"${colName}"`
+        : JSON.stringify(colName);
+    const el = textareaMapRef.current[targetCell.id];
+    if (el) {
+      const start = el.selectionStart ?? targetCell.code.length;
+      const end = el.selectionEnd ?? targetCell.code.length;
+      const nextCode =
+        targetCell.code.slice(0, start) + token + targetCell.code.slice(end);
+      updateCellCode(targetCell.id, nextCode);
+      setActiveCellId(targetCell.id);
+      requestAnimationFrame(() => {
+        el.focus();
+        const pos = start + token.length;
+        el.selectionStart = el.selectionEnd = pos;
+      });
+    } else {
+      updateCellCode(targetCell.id, `${targetCell.code}${token}`);
+    }
+  }
+
   const quickSnippets = useMemo(() => {
     const metric = overview.selected.metric_column || overview.available_columns.measures[0] || "";
     const group = overview.selected.group_column || overview.available_columns.dimensions[0] || "";
@@ -652,21 +777,42 @@ export function NotebookTab({ dataset, overview }: NotebookTabProps) {
           )}
 
           {/* Quick Snippets Strip */}
-          <div className="no-print flex flex-wrap items-center gap-2">
-            <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-500">
-              Modèles rapides :
-            </span>
-            {quickSnippets.map((snip) => (
-              <button
-                key={snip.label}
-                type="button"
-                onClick={() => addCell(snip.language, undefined, snip.code)}
-                className="inline-flex min-h-[38px] items-center gap-1.5 rounded-xl border border-slate-200/90 bg-white px-3 text-xs font-medium text-slate-700 transition hover:border-blue-300 hover:bg-blue-50/50 hover:text-[#1D4ED8] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1D4ED8] motion-reduce:transition-none"
-              >
-                <Plus size={12} aria-hidden="true" />
-                <span>{snip.label}</span>
-              </button>
-            ))}
+          <div className="no-print space-y-2">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-500">
+                Modèles rapides :
+              </span>
+              {quickSnippets.map((snip) => (
+                <button
+                  key={snip.label}
+                  type="button"
+                  onClick={() => addCell(snip.language, undefined, snip.code)}
+                  className="inline-flex min-h-[38px] items-center gap-1.5 rounded-xl border border-slate-200/90 bg-white px-3 text-xs font-medium text-slate-700 transition hover:border-blue-300 hover:bg-blue-50/50 hover:text-[#1D4ED8] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1D4ED8] motion-reduce:transition-none"
+                >
+                  <Plus size={12} aria-hidden="true" />
+                  <span>{snip.label}</span>
+                </button>
+              ))}
+            </div>
+
+            {dataset.profile.columns.length > 0 && (
+              <div className="flex flex-wrap items-center gap-1.5">
+                <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-500">
+                  Colonnes (cliquer pour insérer) :
+                </span>
+                {dataset.profile.columns.map((col) => (
+                  <button
+                    key={col.name}
+                    type="button"
+                    onClick={() => insertColumnIntoActiveCell(col.name)}
+                    title={`Insérer "${col.name}" dans la cellule active`}
+                    className="font-mono-code rounded-lg border border-slate-200/80 bg-white px-2 py-1 text-[11px] font-medium text-slate-700 transition hover:border-blue-300 hover:bg-blue-50/60 hover:text-[#1D4ED8] motion-reduce:transition-none"
+                  >
+                    {col.name}
+                  </button>
+                ))}
+              </div>
+            )}
           </div>
 
           {/* Notebook Cells */}
@@ -718,6 +864,22 @@ export function NotebookTab({ dataset, overview }: NotebookTabProps) {
                   </div>
 
                   <div className="no-print flex items-center gap-1">
+                    {!isCode && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setEditingMarkdownId((cur) =>
+                            cur === cell.id ? null : cell.id
+                          )
+                        }
+                        className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 text-xs font-semibold text-slate-700 transition hover:border-blue-300 hover:text-[#1D4ED8] motion-reduce:transition-none"
+                      >
+                        <Pencil size={12} aria-hidden="true" />
+                        <span>
+                          {editingMarkdownId === cell.id ? "Aperçu" : "Modifier"}
+                        </span>
+                      </button>
+                    )}
                     {isCode && (
                       <button
                         type="button"
@@ -778,44 +940,64 @@ export function NotebookTab({ dataset, overview }: NotebookTabProps) {
                   </div>
                 </div>
 
-                {/* Cell Editor */}
+                {/* Cell Editor / Rendered Markdown */}
                 <div className="bg-white">
-                  <textarea
-                    value={cell.code}
-                    rows={Math.min(20, lineCount)}
-                    spellCheck={cell.language === "markdown"}
-                    aria-label={`Éditeur de code cellule ${index + 1}`}
-                    onChange={(e) => updateCellCode(cell.id, e.target.value)}
-                    onKeyDown={(e) => {
-                      if ((e.shiftKey || e.ctrlKey || e.metaKey) && e.key === "Enter") {
-                        if (isCode) {
+                  {!isCode && editingMarkdownId !== cell.id ? (
+                    <div
+                      onClick={() => setEditingMarkdownId(cell.id)}
+                      className="cursor-text transition hover:bg-slate-50/60"
+                      title="Cliquer pour modifier cette note"
+                    >
+                      <MarkdownCellPreview source={cell.code} />
+                    </div>
+                  ) : (
+                    <textarea
+                      ref={(el) => {
+                        textareaMapRef.current[cell.id] = el;
+                      }}
+                      value={cell.code}
+                      rows={Math.min(20, lineCount)}
+                      spellCheck={cell.language === "markdown"}
+                      aria-label={`Éditeur de code cellule ${index + 1}`}
+                      onFocus={() => setActiveCellId(cell.id)}
+                      onBlur={() => {
+                        if (!isCode) setEditingMarkdownId(null);
+                      }}
+                      onChange={(e) => updateCellCode(cell.id, e.target.value)}
+                      onKeyDown={(e) => {
+                        if ((e.shiftKey || e.ctrlKey || e.metaKey) && e.key === "Enter") {
+                          if (isCode) {
+                            e.preventDefault();
+                            void runSingleCell(cell.id);
+                          } else {
+                            e.preventDefault();
+                            setEditingMarkdownId(null);
+                          }
+                        } else if (e.key === "Tab") {
                           e.preventDefault();
-                          void runSingleCell(cell.id);
+                          const target = e.currentTarget;
+                          const start = target.selectionStart;
+                          const end = target.selectionEnd;
+                          const nextCode =
+                            cell.code.slice(0, start) + "  " + cell.code.slice(end);
+                          updateCellCode(cell.id, nextCode);
+                          requestAnimationFrame(() => {
+                            target.selectionStart = target.selectionEnd = start + 2;
+                          });
                         }
-                      } else if (e.key === "Tab") {
-                        e.preventDefault();
-                        const target = e.currentTarget;
-                        const start = target.selectionStart;
-                        const end = target.selectionEnd;
-                        const nextCode =
-                          cell.code.slice(0, start) + "  " + cell.code.slice(end);
-                        updateCellCode(cell.id, nextCode);
-                        requestAnimationFrame(() => {
-                          target.selectionStart = target.selectionEnd = start + 2;
-                        });
+                      }}
+                      placeholder={
+                        cell.language === "sql"
+                          ? "SELECT * FROM data LIMIT 10;"
+                          : cell.language === "markdown"
+                            ? "Écrivez vos notes d'analyse ici..."
+                            : "# Écrivez votre code Python ici (Shift + Entrée pour exécuter)"
                       }
-                    }}
-                    placeholder={
-                      cell.language === "sql"
-                        ? "SELECT * FROM data LIMIT 10;"
-                        : cell.language === "markdown"
-                          ? "Écrivez vos notes d'analyse ici..."
-                          : "# Écrivez votre code Python ici (Shift + Entrée pour exécuter)"
-                    }
-                    className={`block w-full resize-y border-0 bg-white px-4 py-3 text-[13px] leading-relaxed text-slate-900 placeholder:text-slate-400 focus:outline-none ${
-                      isCode ? "font-mono-code" : "font-sans"
-                    }`}
-                  />
+                      className={`block w-full resize-y border-0 bg-white px-4 py-3 text-[13px] leading-relaxed text-slate-900 placeholder:text-slate-400 focus:outline-none ${
+                        isCode ? "font-mono-code" : "font-sans"
+                      }`}
+                    />
+                  )}
                 </div>
 
                 {/* Cell Output */}

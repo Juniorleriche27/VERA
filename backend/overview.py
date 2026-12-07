@@ -575,7 +575,7 @@ def build_dataset_overview(
     metric_column: str | None = None,
     time_column: str | None = None,
     group_column: str | None = None,
-    granularity: str = "day",
+    granularity: str = "auto",
     filters: Mapping[str, Any] | None = None,
     date_from: str | None = None,
     date_to: str | None = None,
@@ -607,7 +607,6 @@ def build_dataset_overview(
 
     selected_time = time_column if time_column in frame.columns else _pick_column(columns, "time", ("date", "time", "jour"))
     selected_group = group_column if group_column in frame.columns else _pick_column(effective_dim_cols, "dimension", _GROUP_PRIORITY)
-    clean_gran = granularity if granularity in {"day", "week", "month"} else "day"
 
     time_bounds: dict[str, str | None] = {"min": None, "max": None}
     if selected_time and selected_time in frame.columns:
@@ -644,6 +643,19 @@ def build_dataset_overview(
             except Exception:
                 clean_date_to = None
         working_frame = working_frame[mask]
+
+    if granularity in {"day", "week", "month"}:
+        clean_gran = granularity
+    else:
+        clean_gran = "day"
+        if selected_time and selected_time in working_frame.columns and not working_frame.empty:
+            span_ts = pd.to_datetime(working_frame[selected_time], errors="coerce").dropna()
+            if len(span_ts) >= 2:
+                span_days = int((span_ts.max() - span_ts.min()).days)
+                if span_days > 180:
+                    clean_gran = "month"
+                elif span_days > 60:
+                    clean_gran = "week"
 
     metric_for_quality = None if selected_metric == ROW_COUNT_METRIC else selected_metric
     kpis = _compute_kpis(
