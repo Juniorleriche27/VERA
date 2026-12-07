@@ -147,19 +147,19 @@ export function Sidebar({
                     onSelectTab(item.id);
                     onCloseMobile();
                   }}
-                  className={`flex min-h-[44px] w-full items-center rounded-xl transition ${
+                  className={`flex min-h-[46px] w-full items-center rounded-xl border transition motion-reduce:transition-none ${
                     isCompact
                       ? "justify-center px-0"
                       : "gap-3 px-3 py-2 text-left"
                   } ${
                     active
-                      ? "bg-blue-50/90 text-[#1D4ED8]"
-                      : "text-slate-700 hover:bg-slate-100/70"
+                      ? "border-[#1D4ED8] bg-gradient-to-r from-[#2563EB] to-[#1D4ED8] text-white shadow-[0_2px_8px_rgba(37,99,235,0.28)]"
+                      : "border-transparent text-slate-700 hover:border-slate-200 hover:bg-slate-100/80"
                   }`}
                 >
                   <Icon
                     size={18}
-                    className={active ? "text-[#1D4ED8]" : "text-slate-400"}
+                    className={active ? "text-white" : "text-slate-500"}
                     aria-hidden="true"
                   />
                   {!isCompact && (
@@ -169,7 +169,7 @@ export function Sidebar({
                       </span>
                       <span
                         className={`block text-[11px] ${
-                          active ? "text-blue-600/80" : "text-slate-400"
+                          active ? "text-blue-100" : "text-slate-500"
                         }`}
                       >
                         {item.hint}
@@ -244,8 +244,8 @@ export function Sidebar({
     <>
       {/* Desktop collapsible sidebar with independent scroll */}
       <aside
-        className={`no-print hidden h-full shrink-0 border-r border-slate-200/80 bg-white transition-[width] duration-300 ease-[cubic-bezier(0.22,1,0.36,1)] md:block ${
-          collapsed ? "w-[68px]" : "w-[248px]"
+        className={`no-print hidden h-full shrink-0 border-r border-slate-300/80 bg-white shadow-[1px_0_4px_rgba(15,23,42,0.03)] transition-[width] duration-300 ease-[cubic-bezier(0.22,1,0.36,1)] md:block ${
+          collapsed ? "w-[68px]" : "w-[252px]"
         }`}
       >
         {renderContent(collapsed)}

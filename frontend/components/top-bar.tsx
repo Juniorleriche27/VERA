@@ -29,8 +29,8 @@ export function TopBar({
   onSessionChange,
 }: TopBarProps) {
   return (
-    <header className="no-print sticky top-0 z-40 h-16 border-b border-slate-200/80 bg-white/90 backdrop-blur-md">
-      <div className="mx-auto flex h-full max-w-[1160px] items-center justify-between gap-3 px-4 sm:px-6 lg:px-8">
+    <header className="no-print sticky top-0 z-40 h-16 border-b border-slate-300/80 bg-white/95 shadow-[0_1px_3px_rgba(15,23,42,0.05)] backdrop-blur-md">
+      <div className="flex h-full w-full items-center justify-between gap-3 px-4 sm:px-6">
         <div className="flex min-w-0 items-center gap-3">
           {dataset && onToggleMobileMenu && (
             <button

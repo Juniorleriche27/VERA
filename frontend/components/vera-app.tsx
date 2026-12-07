@@ -410,8 +410,8 @@ export function VeraApp() {
     <div
       className={
         dataset && overview
-          ? "flex h-screen flex-col overflow-hidden bg-[#F9FAFB]"
-          : "min-h-screen bg-[#F9FAFB]"
+          ? "flex h-screen flex-col overflow-hidden bg-[#EEF2F7]"
+          : "min-h-screen bg-[#EEF2F7]"
       }
     >
       <TopBar
@@ -506,7 +506,7 @@ export function VeraApp() {
 
             {tab === "overview" && (
               <div className="h-full overflow-y-auto">
-                <div className="mx-auto max-w-[1200px] px-4 py-6 sm:px-6 lg:px-8">
+                <div className="mx-auto w-full max-w-[1600px] px-4 py-5 sm:px-6 lg:px-7">
                   <OverviewTab
                     datasetId={dataset.dataset_id}
                     datasetName={dataset.filename}

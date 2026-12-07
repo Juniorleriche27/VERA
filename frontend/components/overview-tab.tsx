@@ -69,6 +69,73 @@ const FILTER_DIM_PRIORITY = [
   "région",
 ];
 
+const KPI_ACCENTS = [
+  {
+    bar: "from-[#2563EB] to-[#1D4ED8]",
+    badge: "bg-blue-50 text-[#1D4ED8] border-blue-200/80",
+  },
+  {
+    bar: "from-[#4F46E5] to-[#4338CA]",
+    badge: "bg-indigo-50 text-indigo-700 border-indigo-200/80",
+  },
+  {
+    bar: "from-[#059669] to-[#047857]",
+    badge: "bg-emerald-50 text-emerald-700 border-emerald-200/80",
+  },
+  {
+    bar: "from-[#0891B2] to-[#0E7490]",
+    badge: "bg-cyan-50 text-cyan-800 border-cyan-200/80",
+  },
+] as const;
+
+function classifyHighlight(text: string): {
+  label: string;
+  accent: string;
+  pill: string;
+} {
+  const low = text.toLowerCase();
+  if (low.startsWith("tendance")) {
+    return {
+      label: "Tendance",
+      accent: "border-l-[#2563EB]",
+      pill: "bg-blue-50 text-[#1D4ED8]",
+    };
+  }
+  if (low.startsWith("rupture")) {
+    return {
+      label: "Point de rupture",
+      accent: "border-l-[#EA580C]",
+      pill: "bg-orange-50 text-[#C2410C]",
+    };
+  }
+  if (low.startsWith("prévision") || low.startsWith("prevision")) {
+    return {
+      label: "Prévision",
+      accent: "border-l-[#0891B2]",
+      pill: "bg-cyan-50 text-cyan-800",
+    };
+  }
+  if (low.startsWith("segment")) {
+    return {
+      label: "Segment leader",
+      accent: "border-l-[#059669]",
+      pill: "bg-emerald-50 text-emerald-800",
+    };
+  }
+  if (low.startsWith("santé") || low.startsWith("sante")) {
+    return {
+      label: "Qualité & Santé",
+      accent: "border-l-[#4F46E5]",
+      pill: "bg-indigo-50 text-indigo-800",
+    };
+  }
+  return {
+    label: "Constat vérifié",
+    accent: "border-l-slate-500",
+    pill: "bg-slate-100 text-slate-700",
+  };
+}
+
 function formatKpiPrimary(kpi: KpiCardData): string {
   const isMean = kpi.primary_agg === "mean";
   const raw = isMean ? kpi.mean : kpi.sum;
@@ -380,24 +447,24 @@ export function OverviewTab({
         : "border-red-200/80 bg-red-50 text-red-800";
 
   return (
-    <div className="space-y-6">
+    <div className="space-y-5">
       {/* Multi-Sheet Excel Switcher */}
       {resolvedSheets.length > 1 && onSwitchSheet && (
         <section
           aria-label="Onglets du classeur Excel"
-          className="card no-print p-4"
+          className="card no-print overflow-hidden"
         >
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex items-center gap-2 text-xs font-bold uppercase tracking-wider text-slate-600">
+          <div className="panel-header flex flex-wrap items-center justify-between gap-2 px-5 py-3">
+            <div className="flex items-center gap-2 text-xs font-bold uppercase tracking-wider text-slate-700">
               <FileSpreadsheet
                 size={15}
-                className="shrink-0 text-[#1D4ED8]"
+                className="shrink-0 text-[#2563EB]"
                 aria-hidden="true"
               />
               <span>Onglets du classeur ({resolvedSheets.length})</span>
             </div>
             {switchingSheet && (
-              <span className="inline-flex items-center gap-1.5 text-xs font-medium text-[#1D4ED8]">
+              <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#2563EB]">
                 <Loader2
                   size={13}
                   className="animate-spin motion-reduce:animate-none"
@@ -411,7 +478,11 @@ export function OverviewTab({
           <div
             role="tablist"
             aria-label="Choisir l'onglet Excel à analyser"
-            className="mt-3 flex flex-wrap gap-2"
+            className={`grid gap-3 p-4 ${
+              resolvedSheets.length === 2
+                ? "grid-cols-1 sm:grid-cols-2"
+                : "grid-cols-1 sm:grid-cols-2 lg:grid-cols-3"
+            }`}
           >
             {resolvedSheets.map((sheet) => {
               const isActive = sheet.name === resolvedActiveSheet;
@@ -431,22 +502,22 @@ export function OverviewTab({
                   onClick={() => {
                     if (!isActive) onSwitchSheet(sheet.name);
                   }}
-                  className={`inline-flex min-h-[44px] max-w-full items-center gap-2 rounded-xl border px-3.5 py-2 text-xs font-semibold transition motion-reduce:transition-none disabled:opacity-60 ${
+                  className={`flex min-h-[48px] w-full items-center justify-between gap-2 rounded-xl border px-4 py-2.5 text-left text-xs font-semibold transition motion-reduce:transition-none disabled:opacity-60 ${
                     isActive
-                      ? "border-[#1D4ED8] bg-[#1D4ED8] text-white shadow-2xs"
-                      : "border-slate-200 bg-white text-slate-700 hover:border-blue-300 hover:bg-blue-50/50 hover:text-[#1D4ED8]"
+                      ? "border-[#1D4ED8] bg-gradient-to-r from-[#2563EB] to-[#1D4ED8] text-white shadow-[0_3px_10px_rgba(37,99,235,0.28)]"
+                      : "border-slate-300/90 bg-slate-50/70 text-slate-800 hover:border-[#2563EB] hover:bg-blue-50/60 hover:text-[#1D4ED8]"
                   }`}
                 >
                   <span className="min-w-0 truncate">{sheet.name}</span>
                   <span
-                    className={`shrink-0 whitespace-nowrap rounded-full px-2 py-0.5 text-[10px] font-semibold ${
+                    className={`shrink-0 whitespace-nowrap rounded-full px-2.5 py-0.5 text-[10px] font-bold ${
                       isActive
                         ? "bg-white/20 text-white"
                         : sheet.kind === "summary"
-                          ? "bg-amber-50 text-amber-800"
+                          ? "border border-amber-200 bg-amber-50 text-amber-800"
                           : sheet.kind === "dictionary"
-                            ? "bg-slate-100 text-slate-600"
-                            : "bg-blue-50 text-[#1D4ED8]"
+                            ? "border border-slate-200 bg-white text-slate-700"
+                            : "border border-blue-200 bg-blue-50 text-[#1D4ED8]"
                     }`}
                   >
                     {badgeLabel}
@@ -462,24 +533,24 @@ export function OverviewTab({
       {resolvedWarnings.length > 0 && (
         <section
           aria-label="Informations sur la préparation du fichier"
-          className={`rounded-2xl border px-4 py-3.5 text-xs ${
+          className={`rounded-xl border border-l-4 px-4 py-3 text-xs shadow-2xs ${
             hasCautionWarning
-              ? "border-amber-300/80 bg-amber-50/90 text-amber-900"
-              : "border-slate-200/90 bg-white text-slate-700"
+              ? "border-amber-300 border-l-[#EA580C] bg-amber-50/95 text-amber-950"
+              : "border-blue-200/90 border-l-[#2563EB] bg-white text-slate-800"
           }`}
         >
-          <div className="flex flex-wrap items-start justify-between gap-3">
+          <div className="flex flex-wrap items-center justify-between gap-3">
             <div className="flex min-w-0 flex-1 items-start gap-2.5">
               {hasCautionWarning ? (
                 <AlertTriangle
                   size={16}
-                  className="mt-0.5 shrink-0 text-amber-700"
+                  className="mt-0.5 shrink-0 text-[#EA580C]"
                   aria-hidden="true"
                 />
               ) : (
                 <Info
                   size={16}
-                  className="mt-0.5 shrink-0 text-[#1D4ED8]"
+                  className="mt-0.5 shrink-0 text-[#2563EB]"
                   aria-hidden="true"
                 />
               )}
@@ -500,7 +571,7 @@ export function OverviewTab({
                   type="button"
                   disabled={switchingSheet}
                   onClick={() => onSwitchSheet(recommendedDataSheet.name)}
-                  className="inline-flex min-h-[44px] shrink-0 items-center gap-1.5 rounded-xl bg-amber-800 px-3.5 text-xs font-semibold text-white transition hover:bg-amber-900 motion-reduce:transition-none disabled:opacity-60"
+                  className="inline-flex min-h-[44px] shrink-0 items-center gap-1.5 rounded-xl bg-[#EA580C] px-4 text-xs font-semibold text-white shadow-xs transition hover:bg-[#C2410C] motion-reduce:transition-none disabled:opacity-60"
                 >
                   <span>
                     Ouvrir « {recommendedDataSheet.name} » (
@@ -516,106 +587,30 @@ export function OverviewTab({
       {/* Column Controls & Business Filters Bar */}
       <section
         aria-label="Réglages des colonnes et filtres"
-        className="card no-print space-y-4 p-4"
+        className="card no-print overflow-hidden"
       >
-        <div className="flex flex-wrap items-end gap-4">
-          <div className="min-w-[180px] flex-1">
-            <label
-              htmlFor="ov-metric"
-              className="block text-[11px] font-semibold uppercase tracking-wider text-slate-600"
-            >
-              Indicateur principal
-            </label>
-            <select
-              id="ov-metric"
-              value={selected.metric_column || ""}
-              disabled={loading}
-              onChange={(e) =>
-                emitOverviewChange({ metric_column: e.target.value })
-              }
-              className="mt-1 min-h-[44px] w-full rounded-xl border border-slate-200 bg-white px-3 text-sm font-medium text-slate-900"
-            >
-              {available_columns.measures.map((col) => (
-                <option key={col} value={col}>
-                  {col}
-                </option>
-              ))}
-              <option value={ROW_COUNT_METRIC}>
-                Nombre de lignes / commandes
-              </option>
-            </select>
-          </div>
-
-          {available_columns.times.length > 0 && (
-            <div className="min-w-[150px] flex-1">
-              <label
-                htmlFor="ov-time"
-                className="block text-[11px] font-semibold uppercase tracking-wider text-slate-600"
-              >
-                Colonne de date
-              </label>
-              <select
-                id="ov-time"
-                value={selected.time_column || ""}
-                disabled={loading}
-                onChange={(e) =>
-                  emitOverviewChange({ time_column: e.target.value })
-                }
-                className="mt-1 min-h-[44px] w-full rounded-xl border border-slate-200 bg-white px-3 text-sm font-medium text-slate-900"
-              >
-                {available_columns.times.map((col) => (
-                  <option key={col} value={col}>
-                    {col}
-                  </option>
-                ))}
-              </select>
-            </div>
-          )}
-
-          {available_columns.dimensions.length > 0 && (
-            <div className="min-w-[150px] flex-1">
-              <label
-                htmlFor="ov-group"
-                className="block text-[11px] font-semibold uppercase tracking-wider text-slate-600"
-              >
-                Segment / Catégorie
-              </label>
-              <select
-                id="ov-group"
-                value={selected.group_column || ""}
-                disabled={loading}
-                onChange={(e) =>
-                  emitOverviewChange({ group_column: e.target.value })
-                }
-                className="mt-1 min-h-[44px] w-full rounded-xl border border-slate-200 bg-white px-3 text-sm font-medium text-slate-900"
-              >
-                {available_columns.dimensions.map((col) => (
-                  <option key={col} value={col}>
-                    {col}
-                  </option>
-                ))}
-              </select>
-            </div>
-          )}
-
-          <div className="flex items-center gap-2">
+        <div className="panel-header flex flex-wrap items-center justify-between gap-2 px-5 py-2.5">
+          <span className="text-[11px] font-bold uppercase tracking-wider text-slate-700">
+            Paramètres d&apos;analyse
+          </span>
+          <div className="flex flex-wrap items-center gap-2">
             {(filterDimensions.length > 0 || available_columns.times.length > 0) && (
               <button
                 type="button"
                 onClick={() => setShowFilters((v) => !v)}
                 aria-expanded={showFilters || hasActiveFilters}
-                className={`inline-flex min-h-[44px] items-center gap-1.5 rounded-xl border px-3.5 text-xs font-semibold transition motion-reduce:transition-none ${
+                className={`inline-flex min-h-[40px] items-center gap-1.5 rounded-lg border px-3 text-xs font-semibold transition motion-reduce:transition-none ${
                   hasActiveFilters
-                    ? "border-[#1D4ED8] bg-blue-50 text-[#1D4ED8]"
+                    ? "border-[#2563EB] bg-blue-50 text-[#1D4ED8]"
                     : showFilters
-                      ? "border-slate-300 bg-slate-100 text-slate-900"
-                      : "border-slate-200 bg-white text-slate-700 hover:border-blue-300 hover:text-[#1D4ED8]"
+                      ? "border-slate-400 bg-slate-200/70 text-slate-900"
+                      : "border-slate-300 bg-white text-slate-700 hover:border-[#2563EB] hover:text-[#1D4ED8]"
                 }`}
               >
                 <Filter size={14} aria-hidden="true" />
                 <span>Filtres</span>
                 {hasActiveFilters && (
-                  <span className="rounded-full bg-[#1D4ED8] px-1.5 py-0.5 text-[10px] font-bold text-white">
+                  <span className="rounded-full bg-[#2563EB] px-1.5 py-0.5 text-[10px] font-bold text-white">
                     {Object.keys(activeFilters).length +
                       (currentDateFrom || currentDateTo ? 1 : 0)}
                   </span>
@@ -627,7 +622,7 @@ export function OverviewTab({
               <button
                 type="button"
                 onClick={openColumnManager}
-                className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3.5 text-xs font-semibold text-slate-700 transition hover:border-blue-300 hover:text-[#1D4ED8] motion-reduce:transition-none"
+                className="inline-flex min-h-[40px] items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 text-xs font-semibold text-slate-700 transition hover:border-[#2563EB] hover:text-[#1D4ED8] motion-reduce:transition-none"
               >
                 <SlidersHorizontal size={14} aria-hidden="true" />
                 <span>Colonnes</span>
@@ -638,7 +633,7 @@ export function OverviewTab({
               type="button"
               onClick={() => window.print()}
               aria-label="Exporter la Vue d'ensemble en PDF"
-              className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3.5 text-xs font-semibold text-slate-700 transition hover:border-blue-300 hover:text-[#1D4ED8] motion-reduce:transition-none"
+              className="inline-flex min-h-[40px] items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 text-xs font-semibold text-slate-700 transition hover:border-[#2563EB] hover:text-[#1D4ED8] motion-reduce:transition-none"
             >
               <Printer size={14} aria-hidden="true" />
               <span>PDF</span>
@@ -646,211 +641,331 @@ export function OverviewTab({
           </div>
         </div>
 
-        {/* Business Filters Panel */}
-        {(showFilters || hasActiveFilters) && (
-          <div className="border-t border-slate-100 pt-3.5">
-            <div className="flex flex-wrap items-end gap-3">
-              {filterDimensions.map((dim) => (
-                <div key={dim} className="min-w-[140px] flex-1">
-                  <label
-                    htmlFor={`flt-${dim}`}
-                    className="block text-[11px] font-semibold text-slate-600"
-                  >
-                    {dim}
-                  </label>
-                  <select
-                    id={`flt-${dim}`}
-                    value={activeFilters[dim] || ""}
-                    disabled={loading}
-                    onChange={(e) => {
-                      const next = { ...activeFilters };
-                      if (e.target.value) {
-                        next[dim] = e.target.value;
-                      } else {
-                        delete next[dim];
-                      }
-                      emitOverviewChange({ filters: next });
-                    }}
-                    className="mt-1 min-h-[44px] w-full rounded-xl border border-slate-200 bg-slate-50/60 px-3 text-xs font-medium text-slate-900 focus:border-[#1D4ED8] focus:bg-white"
-                  >
-                    <option value="">Tous</option>
-                    {(overview.dimension_values?.[dim] || []).map((val) => (
-                      <option key={val} value={val}>
-                        {val}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-              ))}
-
-              {available_columns.times.length > 0 && (
-                <>
-                  <div className="min-w-[140px]">
-                    <label
-                      htmlFor="flt-date-from"
-                      className="block text-[11px] font-semibold text-slate-600"
-                    >
-                      Du
-                    </label>
-                    <input
-                      id="flt-date-from"
-                      type="date"
-                      value={currentDateFrom}
-                      min={overview.filter_summary?.time_bounds?.min || undefined}
-                      max={overview.filter_summary?.time_bounds?.max || undefined}
-                      disabled={loading}
-                      onChange={(e) =>
-                        emitOverviewChange({ date_from: e.target.value })
-                      }
-                      className="mt-1 min-h-[44px] rounded-xl border border-slate-200 bg-slate-50/60 px-3 text-xs font-medium text-slate-900 focus:border-[#1D4ED8] focus:bg-white"
-                    />
-                  </div>
-                  <div className="min-w-[140px]">
-                    <label
-                      htmlFor="flt-date-to"
-                      className="block text-[11px] font-semibold text-slate-600"
-                    >
-                      Au
-                    </label>
-                    <input
-                      id="flt-date-to"
-                      type="date"
-                      value={currentDateTo}
-                      min={overview.filter_summary?.time_bounds?.min || undefined}
-                      max={overview.filter_summary?.time_bounds?.max || undefined}
-                      disabled={loading}
-                      onChange={(e) =>
-                        emitOverviewChange({ date_to: e.target.value })
-                      }
-                      className="mt-1 min-h-[44px] rounded-xl border border-slate-200 bg-slate-50/60 px-3 text-xs font-medium text-slate-900 focus:border-[#1D4ED8] focus:bg-white"
-                    />
-                  </div>
-                </>
-              )}
-
-              {hasActiveFilters && (
-                <button
-                  type="button"
-                  disabled={loading}
-                  onClick={() =>
-                    emitOverviewChange({ filters: {}, date_from: "", date_to: "" })
-                  }
-                  className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3.5 text-xs font-semibold text-slate-700 transition hover:border-red-300 hover:bg-red-50 hover:text-red-700 motion-reduce:transition-none"
-                >
-                  <RotateCcw size={13} aria-hidden="true" />
-                  <span>Réinitialiser</span>
-                </button>
-              )}
+        <div className="space-y-4 p-4 sm:px-5">
+          <div className="grid grid-cols-1 gap-4 md:grid-cols-3">
+            <div>
+              <label
+                htmlFor="ov-metric"
+                className="block text-[11px] font-bold uppercase tracking-wider text-slate-600"
+              >
+                Indicateur principal
+              </label>
+              <select
+                id="ov-metric"
+                value={selected.metric_column || ""}
+                disabled={loading}
+                onChange={(e) =>
+                  emitOverviewChange({ metric_column: e.target.value })
+                }
+                className="mt-1.5 min-h-[44px] w-full rounded-xl border border-slate-300 bg-slate-50/60 px-3.5 text-sm font-semibold text-slate-900 transition hover:border-slate-400 focus:border-[#2563EB] focus:bg-white"
+              >
+                {available_columns.measures.map((col) => (
+                  <option key={col} value={col}>
+                    {col}
+                  </option>
+                ))}
+                <option value={ROW_COUNT_METRIC}>
+                  Nombre de lignes / commandes
+                </option>
+              </select>
             </div>
 
-            {hasActiveFilters && overview.filter_summary && (
-              <p className="mt-2.5 text-xs font-medium text-[#1D4ED8]">
-                Périmètre filtré :{" "}
-                <strong>
-                  {overview.filter_summary.filtered_rows.toLocaleString("fr-FR")}
-                </strong>{" "}
-                lignes sur{" "}
-                {overview.filter_summary.total_rows.toLocaleString("fr-FR")}.
-              </p>
+            {available_columns.times.length > 0 && (
+              <div>
+                <label
+                  htmlFor="ov-time"
+                  className="block text-[11px] font-bold uppercase tracking-wider text-slate-600"
+                >
+                  Colonne de date
+                </label>
+                <select
+                  id="ov-time"
+                  value={selected.time_column || ""}
+                  disabled={loading}
+                  onChange={(e) =>
+                    emitOverviewChange({ time_column: e.target.value })
+                  }
+                  className="mt-1.5 min-h-[44px] w-full rounded-xl border border-slate-300 bg-slate-50/60 px-3.5 text-sm font-semibold text-slate-900 transition hover:border-slate-400 focus:border-[#2563EB] focus:bg-white"
+                >
+                  {available_columns.times.map((col) => (
+                    <option key={col} value={col}>
+                      {col}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
+
+            {available_columns.dimensions.length > 0 && (
+              <div>
+                <label
+                  htmlFor="ov-group"
+                  className="block text-[11px] font-bold uppercase tracking-wider text-slate-600"
+                >
+                  Segment / Catégorie
+                </label>
+                <select
+                  id="ov-group"
+                  value={selected.group_column || ""}
+                  disabled={loading}
+                  onChange={(e) =>
+                    emitOverviewChange({ group_column: e.target.value })
+                  }
+                  className="mt-1.5 min-h-[44px] w-full rounded-xl border border-slate-300 bg-slate-50/60 px-3.5 text-sm font-semibold text-slate-900 transition hover:border-slate-400 focus:border-[#2563EB] focus:bg-white"
+                >
+                  {available_columns.dimensions.map((col) => (
+                    <option key={col} value={col}>
+                      {col}
+                    </option>
+                  ))}
+                </select>
+              </div>
             )}
           </div>
-        )}
+
+          {/* Business Filters Panel */}
+          {(showFilters || hasActiveFilters) && (
+            <div className="rounded-xl border border-slate-200 bg-slate-50/80 p-3.5">
+              <div className="flex flex-wrap items-end gap-3">
+                {filterDimensions.map((dim) => (
+                  <div key={dim} className="min-w-[140px] flex-1">
+                    <label
+                      htmlFor={`flt-${dim}`}
+                      className="block text-[11px] font-semibold text-slate-700"
+                    >
+                      {dim}
+                    </label>
+                    <select
+                      id={`flt-${dim}`}
+                      value={activeFilters[dim] || ""}
+                      disabled={loading}
+                      onChange={(e) => {
+                        const next = { ...activeFilters };
+                        if (e.target.value) {
+                          next[dim] = e.target.value;
+                        } else {
+                          delete next[dim];
+                        }
+                        emitOverviewChange({ filters: next });
+                      }}
+                      className="mt-1 min-h-[44px] w-full rounded-xl border border-slate-300 bg-white px-3 text-xs font-medium text-slate-900 focus:border-[#2563EB]"
+                    >
+                      <option value="">Tous</option>
+                      {(overview.dimension_values?.[dim] || []).map((val) => (
+                        <option key={val} value={val}>
+                          {val}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                ))}
+
+                {available_columns.times.length > 0 && (
+                  <>
+                    <div className="min-w-[140px]">
+                      <label
+                        htmlFor="flt-date-from"
+                        className="block text-[11px] font-semibold text-slate-700"
+                      >
+                        Du
+                      </label>
+                      <input
+                        id="flt-date-from"
+                        type="date"
+                        value={currentDateFrom}
+                        min={overview.filter_summary?.time_bounds?.min || undefined}
+                        max={overview.filter_summary?.time_bounds?.max || undefined}
+                        disabled={loading}
+                        onChange={(e) =>
+                          emitOverviewChange({ date_from: e.target.value })
+                        }
+                        className="mt-1 min-h-[44px] rounded-xl border border-slate-300 bg-white px-3 text-xs font-medium text-slate-900 focus:border-[#2563EB]"
+                      />
+                    </div>
+                    <div className="min-w-[140px]">
+                      <label
+                        htmlFor="flt-date-to"
+                        className="block text-[11px] font-semibold text-slate-700"
+                      >
+                        Au
+                      </label>
+                      <input
+                        id="flt-date-to"
+                        type="date"
+                        value={currentDateTo}
+                        min={overview.filter_summary?.time_bounds?.min || undefined}
+                        max={overview.filter_summary?.time_bounds?.max || undefined}
+                        disabled={loading}
+                        onChange={(e) =>
+                          emitOverviewChange({ date_to: e.target.value })
+                        }
+                        className="mt-1 min-h-[44px] rounded-xl border border-slate-300 bg-white px-3 text-xs font-medium text-slate-900 focus:border-[#2563EB]"
+                      />
+                    </div>
+                  </>
+                )}
+
+                {hasActiveFilters && (
+                  <button
+                    type="button"
+                    disabled={loading}
+                    onClick={() =>
+                      emitOverviewChange({ filters: {}, date_from: "", date_to: "" })
+                    }
+                    className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl border border-red-200 bg-white px-3.5 text-xs font-semibold text-red-700 transition hover:bg-red-50 motion-reduce:transition-none"
+                  >
+                    <RotateCcw size={13} aria-hidden="true" />
+                    <span>Réinitialiser</span>
+                  </button>
+                )}
+              </div>
+
+              {hasActiveFilters && overview.filter_summary && (
+                <p className="mt-2.5 text-xs font-semibold text-[#1D4ED8]">
+                  Périmètre filtré :{" "}
+                  <strong>
+                    {overview.filter_summary.filtered_rows.toLocaleString("fr-FR")}
+                  </strong>{" "}
+                  lignes sur{" "}
+                  {overview.filter_summary.total_rows.toLocaleString("fr-FR")}.
+                </p>
+              )}
+            </div>
+          )}
+        </div>
       </section>
 
-      {/* Instant Highlights */}
+      {/* Instant Highlights — Individual Delimited Insight Cards */}
       {highlights_fr.length > 0 && (
         <section
           aria-label="Synthèse automatique"
-          className="rounded-2xl border border-blue-200/70 bg-blue-50/50 p-5"
+          className="card overflow-hidden"
         >
-          <div className="flex items-center gap-2 text-[11px] font-bold uppercase tracking-wider text-[#1D4ED8]">
-            <Activity size={14} aria-hidden="true" />
-            <span>Synthèse automatique vérifiée</span>
+          <div className="panel-header flex items-center justify-between gap-2 px-5 py-3">
+            <div className="flex items-center gap-2 text-xs font-bold uppercase tracking-wider text-[#1D4ED8]">
+              <Activity size={15} aria-hidden="true" />
+              <span>Synthèse automatique vérifiée</span>
+            </div>
+            <span className="rounded-full border border-blue-200 bg-blue-50 px-2.5 py-0.5 text-[11px] font-semibold text-[#1D4ED8]">
+              {highlights_fr.length} constats clés
+            </span>
           </div>
-          <ul className="mt-3 grid gap-2 sm:grid-cols-2">
-            {highlights_fr.map((item) => (
-              <li
-                key={item}
-                className="flex items-start gap-2 text-sm font-medium text-slate-800"
-              >
-                <CheckCircle2
-                  size={15}
-                  className="mt-0.5 shrink-0 text-[#1D4ED8]"
-                  aria-hidden="true"
-                />
-                <span>{item}</span>
-              </li>
-            ))}
-          </ul>
+          <div
+            className={`grid gap-3.5 p-4 sm:p-5 ${
+              highlights_fr.length <= 2
+                ? "grid-cols-1 md:grid-cols-2"
+                : highlights_fr.length === 3
+                  ? "grid-cols-1 md:grid-cols-3"
+                  : "grid-cols-1 sm:grid-cols-2 xl:grid-cols-4"
+            }`}
+          >
+            {highlights_fr.map((item) => {
+              const meta = classifyHighlight(item);
+              return (
+                <div
+                  key={item}
+                  className={`flex flex-col justify-between rounded-xl border border-slate-200/90 border-l-[3px] ${meta.accent} bg-slate-50/60 p-3.5 shadow-[0_1px_2px_rgba(15,23,42,0.03)]`}
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span
+                      className={`inline-flex items-center rounded-md px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider ${meta.pill}`}
+                    >
+                      {meta.label}
+                    </span>
+                    <CheckCircle2
+                      size={14}
+                      className="shrink-0 text-slate-400"
+                      aria-hidden="true"
+                    />
+                  </div>
+                  <p className="mt-2.5 text-[13px] font-medium leading-snug text-slate-800">
+                    {item}
+                  </p>
+                </div>
+              );
+            })}
+          </div>
         </section>
       )}
 
       {/* KPI Cards */}
       {kpis.length > 0 && (
         <section aria-label="Indicateurs clés">
-          <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
-            {kpis.slice(0, 4).map((kpi) => {
+          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-4">
+            {kpis.slice(0, 4).map((kpi, idx) => {
               const up = (kpi.change_percent ?? 0) > 0;
               const down = (kpi.change_percent ?? 0) < 0;
               const isMean = kpi.primary_agg === "mean";
+              const accent = KPI_ACCENTS[idx % KPI_ACCENTS.length];
               return (
-                <article key={kpi.column} className="card p-5">
-                  <div className="flex items-center justify-between gap-2">
-                    <div className="flex min-w-0 items-center gap-1.5">
-                      <span className="truncate text-[11px] font-semibold uppercase tracking-wider text-slate-600">
-                        {kpi.column}
-                      </span>
-                      <span className="shrink-0 rounded-md bg-slate-100 px-1.5 py-0.5 text-[10px] font-semibold text-slate-600">
-                        {isMean ? "Moy." : "Total"}
-                      </span>
+                <article
+                  key={kpi.column}
+                  className="card card-interactive flex flex-col justify-between overflow-hidden"
+                >
+                  <div
+                    className={`h-1 w-full bg-gradient-to-r ${accent.bar}`}
+                    aria-hidden="true"
+                  />
+                  <div className="p-5 pb-4">
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex min-w-0 items-center gap-1.5">
+                        <span className="truncate text-[11px] font-bold uppercase tracking-wider text-slate-600">
+                          {kpi.column}
+                        </span>
+                        <span
+                          className={`shrink-0 rounded-md border px-1.5 py-0.5 text-[10px] font-bold ${accent.badge}`}
+                        >
+                          {isMean ? "Moy." : "Total"}
+                        </span>
+                      </div>
+                      {kpi.change_percent !== null && (
+                        <span
+                          className={`inline-flex shrink-0 items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-bold ${
+                            up
+                              ? "bg-emerald-50 text-emerald-800"
+                              : down
+                                ? "bg-red-50 text-red-700"
+                                : "bg-slate-100 text-slate-700"
+                          }`}
+                        >
+                          {up && <TrendingUp size={12} aria-hidden="true" />}
+                          {down && <TrendingDown size={12} aria-hidden="true" />}
+                          {formatPercentFr(kpi.change_percent)}
+                        </span>
+                      )}
                     </div>
-                    {kpi.change_percent !== null && (
-                      <span
-                        className={`inline-flex shrink-0 items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-semibold ${
-                          up
-                            ? "bg-emerald-50 text-emerald-700"
-                            : down
-                              ? "bg-red-50 text-red-700"
-                              : "bg-slate-100 text-slate-600"
-                        }`}
-                      >
-                        {up && <TrendingUp size={12} aria-hidden="true" />}
-                        {down && <TrendingDown size={12} aria-hidden="true" />}
-                        {formatPercentFr(kpi.change_percent)}
-                      </span>
-                    )}
+                    <p
+                      title={formatExactFr(isMean ? kpi.mean : kpi.sum)}
+                      className="metric-value mt-3 text-[28px] font-bold leading-none text-slate-950"
+                    >
+                      {formatKpiPrimary(kpi)}
+                    </p>
                   </div>
-                  <p
-                    title={formatExactFr(isMean ? kpi.mean : kpi.sum)}
-                    className="metric-value mt-2 text-2xl font-bold text-slate-950"
-                  >
-                    {formatKpiPrimary(kpi)}
-                  </p>
-                  <p className="mt-1.5 text-xs text-slate-500">
+                  <div className="border-t border-slate-200/80 bg-slate-50/90 px-5 py-2.5 text-xs text-slate-600">
                     {isMean ? (
                       <>
                         Méd.{" "}
-                        <span className="metric-value font-semibold text-slate-700">
+                        <span className="metric-value font-semibold text-slate-900">
                           {formatNumberFr(kpi.median)}
                         </span>{" "}
                         · Min–Max{" "}
-                        <span className="metric-value font-semibold text-slate-700">
+                        <span className="metric-value font-semibold text-slate-900">
                           {formatNumberFr(kpi.min)}–{formatNumberFr(kpi.max)}
                         </span>
                       </>
                     ) : (
                       <>
                         Moy.{" "}
-                        <span className="metric-value font-semibold text-slate-700">
+                        <span className="metric-value font-semibold text-slate-900">
                           {formatNumberFr(kpi.mean)}
                         </span>{" "}
                         · Méd.{" "}
-                        <span className="metric-value font-semibold text-slate-700">
+                        <span className="metric-value font-semibold text-slate-900">
                           {formatNumberFr(kpi.median)}
                         </span>
                       </>
                     )}
-                  </p>
+                  </div>
                 </article>
               );
             })}
@@ -860,13 +975,13 @@ export function OverviewTab({
 
       {/* Main Chart */}
       {timeseries && tsData.length > 0 && (
-        <section className="card p-5 sm:p-6" aria-label="Évolution et prévision">
-          <div className="mb-4 flex flex-wrap items-start justify-between gap-3">
+        <section className="card overflow-hidden" aria-label="Évolution et prévision">
+          <div className="panel-header flex flex-wrap items-center justify-between gap-3 px-5 py-3.5">
             <div>
-              <h2 className="text-base font-bold text-slate-950">
-                Évolution réelle & prévision — {timeseries.metric_column}
+              <h2 className="text-sm font-bold text-slate-950 sm:text-base">
+                Évolution réelle &amp; prévision — {timeseries.metric_column}
               </h2>
-              <p className="mt-0.5 text-xs text-slate-500">
+              <p className="mt-0.5 text-xs text-slate-600">
                 Valeurs observées, tendance linéaire
                 {timeseries.forecast_meta
                   ? ` et projection sur les ${timeseries.forecast_meta.horizon} prochaines périodes`
@@ -878,7 +993,7 @@ export function OverviewTab({
               <div
                 role="tablist"
                 aria-label="Granularité temporelle"
-                className="no-print inline-flex rounded-xl border border-slate-200 bg-slate-50 p-0.5 text-xs font-semibold"
+                className="no-print inline-flex rounded-xl border border-slate-300 bg-slate-100/90 p-0.5 text-xs font-semibold"
               >
                 {(
                   [
@@ -896,8 +1011,8 @@ export function OverviewTab({
                     onClick={() => emitOverviewChange({ granularity: g.key })}
                     className={`min-h-[36px] rounded-lg px-3 transition motion-reduce:transition-none ${
                       currentGranularity === g.key
-                        ? "bg-white text-[#1D4ED8] shadow-2xs"
-                        : "text-slate-600 hover:text-slate-900"
+                        ? "bg-[#2563EB] text-white shadow-2xs"
+                        : "text-slate-700 hover:text-slate-950"
                     }`}
                   >
                     {g.label}
@@ -905,7 +1020,7 @@ export function OverviewTab({
                 ))}
               </div>
               {timeseries.change_point && (
-                <span className="inline-flex items-center gap-1.5 rounded-full border border-amber-200/80 bg-amber-50 px-3 py-1 text-xs font-semibold text-amber-800">
+                <span className="inline-flex items-center gap-1.5 rounded-full border border-orange-200 bg-orange-50 px-3 py-1 text-xs font-semibold text-[#C2410C]">
                   <AlertTriangle size={13} aria-hidden="true" />
                   Rupture autour du {timeseries.change_point.timestamp}
                 </span>
@@ -913,7 +1028,8 @@ export function OverviewTab({
             </div>
           </div>
 
-          <div className="h-[310px] w-full">
+          <div className="p-5 sm:p-6">
+            <div className="h-[320px] w-full">
             <ResponsiveContainer width="100%" height="100%">
               <ComposedChart
                 data={tsData}
@@ -1001,31 +1117,32 @@ export function OverviewTab({
               </ComposedChart>
             </ResponsiveContainer>
           </div>
+          </div>
         </section>
       )}
 
       {/* Breakdown + Quality */}
-      <div className="grid gap-5 xl:grid-cols-[minmax(0,1.4fr)_minmax(0,1fr)]">
+      <div className="grid gap-5 xl:grid-cols-2">
         {breakdown && breakdown.items.length > 0 && (
           <section
-            className="card p-5 sm:p-6"
+            className="card overflow-hidden"
             aria-label="Répartition par catégorie"
           >
-            <div className="flex flex-wrap items-start justify-between gap-2">
+            <div className="panel-header flex flex-wrap items-center justify-between gap-2 px-5 py-3.5">
               <div>
-                <h2 className="text-base font-bold text-slate-950">
+                <h2 className="text-sm font-bold text-slate-950 sm:text-base">
                   Comparaison par {breakdown.group_column}
                 </h2>
-                <p className="mt-0.5 text-xs text-slate-500">
+                <p className="mt-0.5 text-xs text-slate-600">
                   Cumul de {breakdown.metric_column} et part du total.
                 </p>
               </div>
               {breakdown.significance && (
                 <span
-                  className={`rounded-full px-2.5 py-1 text-[11px] font-semibold ${
+                  className={`rounded-full border px-2.5 py-1 text-[11px] font-bold ${
                     breakdown.significance.significant
-                      ? "bg-emerald-50 text-emerald-800"
-                      : "bg-slate-100 text-slate-600"
+                      ? "border-emerald-200 bg-emerald-50 text-emerald-800"
+                      : "border-slate-200 bg-slate-100 text-slate-600"
                   }`}
                 >
                   {breakdown.significance.significant
@@ -1035,7 +1152,8 @@ export function OverviewTab({
               )}
             </div>
 
-            <div className="mt-4 h-[220px] w-full">
+            <div className="p-5">
+            <div className="h-[230px] w-full">
               <ResponsiveContainer width="100%" height="100%">
                 <BarChart
                   data={breakdown.items}
@@ -1072,88 +1190,90 @@ export function OverviewTab({
               </ResponsiveContainer>
             </div>
 
-            <div className="mt-4 space-y-2 border-t border-slate-100 pt-3">
+            <div className="mt-4 space-y-2 border-t border-slate-200/80 pt-3.5">
               {breakdown.items.slice(0, 5).map((row) => (
                 <div
                   key={row.group}
-                  className="flex items-center justify-between text-xs"
+                  className="flex items-center justify-between rounded-lg border border-slate-200/70 bg-slate-50/70 px-3 py-2 text-xs"
                 >
-                  <span className="font-semibold text-slate-800">
+                  <span className="font-semibold text-slate-900">
                     {row.group}
                   </span>
-                  <span className="metric-value text-slate-500">
-                    {formatNumberFr(row.total)} ({row.share_percent} %) · moy.{" "}
+                  <span className="metric-value text-slate-600">
+                    <strong className="text-slate-900">{formatNumberFr(row.total)}</strong> ({row.share_percent} %) · moy.{" "}
                     {formatNumberFr(row.mean)}
                   </span>
                 </div>
               ))}
             </div>
+            </div>
           </section>
         )}
 
         <div className="space-y-5">
-          <section className="card p-5" aria-label="Santé des données">
-            <div className="flex items-center justify-between">
-              <h2 className="flex items-center gap-2 text-base font-bold text-slate-950">
+          <section className="card overflow-hidden" aria-label="Santé des données">
+            <div className="panel-header flex items-center justify-between px-5 py-3.5">
+              <h2 className="flex items-center gap-2 text-sm font-bold text-slate-950 sm:text-base">
                 <ShieldCheck
                   size={17}
-                  className="text-[#1D4ED8]"
+                  className="text-[#2563EB]"
                   aria-hidden="true"
                 />
                 Santé du fichier
               </h2>
               <span
-                className={`rounded-full border px-3 py-1 text-xs font-semibold ${qualityTone}`}
+                className={`rounded-full border px-3 py-1 text-xs font-bold ${qualityTone}`}
               >
                 {quality.score}/100 · {quality.status_label}
               </span>
             </div>
 
-            <dl className="mt-4 grid grid-cols-3 gap-3 text-center">
-              <div className="rounded-xl bg-slate-50 p-3">
-                <dt className="text-[11px] font-medium text-slate-500">
+            <div className="p-5">
+            <dl className="grid grid-cols-3 gap-3 text-center">
+              <div className="rounded-xl border border-slate-200 bg-slate-50/80 p-3.5">
+                <dt className="text-[11px] font-semibold text-slate-600">
                   Complétude
                 </dt>
-                <dd className="metric-value mt-1 text-base font-bold text-slate-950">
+                <dd className="metric-value mt-1.5 text-lg font-bold text-slate-950">
                   {quality.completeness_percent} %
                 </dd>
               </div>
-              <div className="rounded-xl bg-slate-50 p-3">
-                <dt className="text-[11px] font-medium text-slate-600">
+              <div className="rounded-xl border border-slate-200 bg-slate-50/80 p-3.5">
+                <dt className="text-[11px] font-semibold text-slate-600">
                   Doublons
                 </dt>
-                <dd className="metric-value mt-1 text-base font-bold text-slate-950">
+                <dd className="metric-value mt-1.5 text-lg font-bold text-slate-950">
                   {quality.duplicate_rows}
                 </dd>
                 {quality.duplicate_column && quality.duplicate_rows > 0 && (
                   <span
                     title={`Identifiants dupliqués dans ${quality.duplicate_column}`}
-                    className="mt-0.5 block truncate text-[10px] font-medium text-amber-800"
+                    className="mt-0.5 block truncate text-[10px] font-semibold text-[#C2410C]"
                   >
                     {quality.duplicate_column}
                   </span>
                 )}
               </div>
-              <div className="rounded-xl bg-slate-50 p-3">
-                <dt className="text-[11px] font-medium text-slate-600">
+              <div className="rounded-xl border border-slate-200 bg-slate-50/80 p-3.5">
+                <dt className="text-[11px] font-semibold text-slate-600">
                   Aberrantes
                 </dt>
-                <dd className="metric-value mt-1 text-base font-bold text-slate-950">
+                <dd className="metric-value mt-1.5 text-lg font-bold text-slate-950">
                   {quality.outlier_count}
                 </dd>
               </div>
             </dl>
 
             {quality.missing_columns.length > 0 && (
-              <div className="mt-3 flex flex-wrap gap-1.5 border-t border-slate-100 pt-3">
+              <div className="mt-3.5 flex flex-wrap gap-2 border-t border-slate-200/80 pt-3.5">
                 {quality.missing_columns.slice(0, 4).map((mc) => (
                   <span
                     key={mc.column}
-                    className="inline-flex items-center gap-1 rounded-lg bg-slate-100 px-2 py-1 text-[11px] font-medium text-slate-700"
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1 text-[11px] font-medium text-slate-700"
                   >
-                    <span className="truncate">{mc.column}</span>
-                    <span className="font-semibold text-slate-900">
-                      ({mc.missing_count.toLocaleString("fr-FR")} vides)
+                    <span className="truncate font-semibold text-slate-900">{mc.column}</span>
+                    <span className="text-slate-600">
+                      {mc.missing_count.toLocaleString("fr-FR")} vides
                     </span>
                   </span>
                 ))}
@@ -1165,26 +1285,29 @@ export function OverviewTab({
                 <button
                   type="button"
                   onClick={handleOpenCleaningNotebook}
-                  className="no-print mt-3.5 inline-flex min-h-[44px] w-full items-center justify-center gap-2 rounded-xl border border-blue-200/80 bg-blue-50/50 px-3.5 text-xs font-semibold text-[#1D4ED8] transition hover:border-blue-300 hover:bg-blue-50 motion-reduce:transition-none"
+                  className="no-print mt-4 inline-flex min-h-[44px] w-full items-center justify-center gap-2 rounded-xl border border-[#2563EB]/30 bg-blue-50/70 px-3.5 text-xs font-bold text-[#1D4ED8] transition hover:border-[#2563EB] hover:bg-blue-100/70 motion-reduce:transition-none"
                 >
                   <Code2 size={14} aria-hidden="true" />
                   <span>Corriger dans le Notebook</span>
                 </button>
               )}
+            </div>
           </section>
 
           {overview.suggested_questions.length > 0 && (
-            <section className="card no-print p-5" aria-label="Questions rapides">
-              <h2 className="text-sm font-bold text-slate-950">
-                Poser une question à l&apos;Assistant
-              </h2>
-              <div className="mt-3 space-y-2">
+            <section className="card no-print overflow-hidden" aria-label="Questions rapides">
+              <div className="panel-header px-5 py-3">
+                <h2 className="text-xs font-bold uppercase tracking-wider text-slate-700">
+                  Poser une question à l&apos;Assistant
+                </h2>
+              </div>
+              <div className="space-y-2 p-4">
                 {overview.suggested_questions.map((q) => (
                   <button
                     key={q}
                     type="button"
                     onClick={() => onAskSuggested(q)}
-                    className="min-h-[44px] w-full rounded-xl border border-slate-200/80 bg-slate-50/60 px-3.5 py-2.5 text-left text-xs font-medium text-slate-700 transition hover:border-blue-300 hover:bg-blue-50/50 hover:text-[#1D4ED8] motion-reduce:transition-none"
+                    className="min-h-[44px] w-full rounded-xl border border-slate-200 bg-slate-50/70 px-3.5 py-2.5 text-left text-xs font-medium text-slate-800 transition hover:border-[#2563EB] hover:bg-blue-50/60 hover:text-[#1D4ED8] motion-reduce:transition-none"
                   >
                     {q}
                   </button>
@@ -1197,7 +1320,7 @@ export function OverviewTab({
 
       {/* Preview Table */}
       <section className="card overflow-hidden" aria-label="Aperçu du tableau">
-        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 px-5 py-3">
+        <div className="panel-header flex flex-wrap items-center justify-between gap-2 px-5 py-3">
           <h2 className="flex items-center gap-2 text-xs font-bold uppercase tracking-wider text-slate-600">
             <Database size={14} className="text-slate-400" aria-hidden="true" />
             Aperçu ({preview.shown_rows} lignes sur{" "}

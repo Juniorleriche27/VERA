@@ -304,7 +304,7 @@ export function StudioTab({
       </aside>
 
       {/* RIGHT PANE: Compact config bar + Independent scroll results */}
-      <div className="flex min-h-0 flex-1 flex-col bg-[#F9FAFB]">
+      <div className="flex min-h-0 flex-1 flex-col bg-[#EEF2F7]">
         {showAllDirectory ? (
           <div className="flex-1 overflow-y-auto p-5 sm:p-6">
             <div className="mx-auto max-w-[1000px]">

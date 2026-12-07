@@ -601,10 +601,10 @@ export function NotebookTab({
   const busyKernel = kernelState === "loading" || kernelState === "running";
 
   return (
-    <div className="flex h-full min-h-0 flex-col bg-[#F9FAFB]">
+    <div className="flex h-full min-h-0 flex-col bg-[#EEF2F7]">
       {/* Sticky Notebook Toolbar */}
-      <div className="no-print shrink-0 border-b border-slate-200/80 bg-white px-4 py-3 sm:px-6">
-        <div className="mx-auto flex max-w-[1160px] flex-wrap items-center justify-between gap-3">
+      <div className="no-print shrink-0 border-b border-slate-300/80 bg-white px-4 py-3 shadow-[0_1px_2px_rgba(15,23,42,0.04)] sm:px-6">
+        <div className="mx-auto flex w-full max-w-[1600px] flex-wrap items-center justify-between gap-3">
           {/* Kernel status */}
           <div className="flex min-w-0 items-center gap-2.5">
             <span
@@ -755,8 +755,8 @@ export function NotebookTab({
       </div>
 
       {/* Scrollable Cells Canvas */}
-      <div className="min-h-0 flex-1 overflow-y-auto px-4 py-6 sm:px-6">
-        <div className="mx-auto max-w-[1160px] space-y-4">
+      <div className="min-h-0 flex-1 overflow-y-auto px-4 py-5 sm:px-6">
+        <div className="mx-auto w-full max-w-[1600px] space-y-4">
           {kernelState === "error" && (
             <div
               role="alert"
