@@ -341,6 +341,8 @@ class PreprocessingAgent:
                 cname = str(col)
                 if not _ID_COL_RE.search(cname):
                     continue
+                if f"{cname}_doublon" in frame.columns:
+                    continue
                 key_info = _key_duplicate_masks(frame[col])
                 n_valid = key_info["valid_count"]
                 if n_valid < 10:
@@ -657,7 +659,7 @@ class PreprocessingAgent:
                 out_pct = round((total_out / len(non_null)) * 100.0, 2)
                 neg_cnt = int((non_null < 0).sum())
 
-                if total_out > 0 and (total_out >= 10 or out_pct >= 0.5):
+                if total_out > 0 and (total_out >= 10 or out_pct >= 0.5) and f"{cname}_outlier" not in frame.columns:
                     extra_neg = (
                         f" (dont {neg_cnt} valeur(s) négative(s), ex. retours ou avoirs)"
                         if neg_cnt > 0
@@ -715,7 +717,7 @@ class PreprocessingAgent:
                     )
 
             # Zero-value check on price / unit-cost columns (division-by-zero risk)
-            if _UNIT_PRICE_RE.search(cname):
+            if _UNIT_PRICE_RE.search(cname) and f"{cname}_est_zero" not in frame.columns:
                 zero_cnt = int((non_null == 0).sum())
                 if zero_cnt > 0:
                     z_pct = round((zero_cnt / len(non_null)) * 100.0, 2)

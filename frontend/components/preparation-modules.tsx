@@ -15,6 +15,7 @@ import {
   ShieldAlert,
   ShieldCheck,
   SlidersHorizontal,
+  Upload,
 } from "lucide-react";
 import { readableError, veraApi } from "@/lib/vera-api";
 import type {
@@ -962,6 +963,10 @@ export function ImputationBenchmarkPanel({
 /* 5. RAPPROCHER DEUX SOURCES DE DONNÉES                                      */
 /* -------------------------------------------------------------------------- */
 
+function pickSmartCol(cols: string[], pattern: RegExp, fallback = ""): string {
+  return cols.find((c) => pattern.test(c)) || fallback;
+}
+
 export function ReconcileSourcesPanel({
   dataset,
 }: {
@@ -970,18 +975,29 @@ export function ReconcileSourcesPanel({
   const [datasets, setDatasets] = useState<DatasetListItem[]>([]);
   const [rightDatasetId, setRightDatasetId] = useState("");
   const [rightCols, setRightCols] = useState<string[]>([]);
+  const [uploadingRight, setUploadingRight] = useState(false);
 
   const leftCols = dataset.profile.columns.map((c) => c.name);
-  const [lRef, setLRef] = useState(leftCols[0] || "");
+  const leftMeasures = dataset.profile.columns
+    .filter((c) => c.role === "measure")
+    .map((c) => c.name);
+
+  const [lRef, setLRef] = useState(
+    pickSmartCol(leftCols, /ref|facture|commande|invoice|order|id/i, leftCols[0] || "")
+  );
   const [lAmt, setLAmt] = useState(
-    dataset.profile.columns.find((c) => c.role === "measure")?.name ||
-      leftCols[0] ||
-      ""
+    pickSmartCol(
+      leftMeasures,
+      /montant|total|chiffre|amount|revenue|ttc|net|paye|payé|ca$/i,
+      leftMeasures[0] || leftCols[0] || ""
+    )
   );
   const [lDate, setLDate] = useState(
     dataset.profile.columns.find((c) => c.role === "time")?.name || ""
   );
-  const [lCur, setLCur] = useState("");
+  const [lCur, setLCur] = useState(
+    pickSmartCol(leftCols, /devise|currency|monnaie/i, "")
+  );
 
   const [rRef, setRRef] = useState("");
   const [rAmt, setRAmt] = useState("");
@@ -1014,19 +1030,41 @@ export function ReconcileSourcesPanel({
     void veraApi.getDataset(rightDatasetId).then((res) => {
       if (!active) return;
       const cols = res.profile.columns.map((c) => c.name);
+      const measures = res.profile.columns
+        .filter((c) => c.role === "measure")
+        .map((c) => c.name);
       setRightCols(cols);
-      setRRef(cols[0] || "");
+      setRRef(pickSmartCol(cols, /ref|facture|commande|invoice|order|id/i, cols[0] || ""));
       setRAmt(
-        res.profile.columns.find((c) => c.role === "measure")?.name ||
-          cols[0] ||
-          ""
+        pickSmartCol(
+          measures,
+          /montant|total|amount|paye|payé|reglement|règlement|ttc|net/i,
+          measures[0] || cols[0] || ""
+        )
       );
       setRDate(res.profile.columns.find((c) => c.role === "time")?.name || "");
+      setRCur(pickSmartCol(cols, /devise|currency|monnaie/i, ""));
     });
     return () => {
       active = false;
     };
   }, [rightDatasetId]);
+
+  async function handleUploadSecondSource(file: File | null) {
+    if (!file || uploadingRight) return;
+    setUploadingRight(true);
+    setErr(null);
+    try {
+      const uploaded = await veraApi.uploadDataset(file);
+      const list = await veraApi.listDatasets();
+      setDatasets(list.datasets);
+      setRightDatasetId(uploaded.dataset_id);
+    } catch (e) {
+      setErr(readableError(e));
+    } finally {
+      setUploadingRight(false);
+    }
+  }
 
   async function runReconciliation() {
     if (!rightDatasetId || !lAmt || !rAmt) return;
@@ -1148,21 +1186,45 @@ export function ReconcileSourcesPanel({
           </div>
 
           <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-4 space-y-2.5">
-            <label className="block text-xs font-bold text-slate-900">
-              Source B (fichier de règlements)
-              <select
-                value={rightDatasetId}
-                onChange={(e) => setRightDatasetId(e.target.value)}
-                className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2 py-1.5 text-xs font-normal"
-              >
-                <option value="">Choisir un deuxième fichier...</option>
-                {datasets.map((d) => (
-                  <option key={d.dataset_id} value={d.dataset_id}>
-                    {d.filename} ({d.row_count} lignes)
-                  </option>
-                ))}
-              </select>
-            </label>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="text-xs font-bold text-slate-900">
+                Source B (fichier de règlements)
+              </span>
+              <label className="inline-flex min-h-[32px] cursor-pointer items-center gap-1.5 rounded-lg border border-blue-200 bg-blue-50 px-2.5 text-[11px] font-semibold text-[#1D4ED8] transition hover:bg-blue-100 motion-reduce:transition-none">
+                {uploadingRight ? (
+                  <Loader2 size={12} className="animate-spin" />
+                ) : (
+                  <Upload size={12} />
+                )}
+                <span>
+                  {uploadingRight ? "Import..." : "+ Importer un 2e fichier"}
+                </span>
+                <input
+                  type="file"
+                  accept=".csv,.xlsx,.xls"
+                  className="hidden"
+                  disabled={uploadingRight}
+                  onChange={(e) => {
+                    const f = e.target.files?.[0] || null;
+                    e.currentTarget.value = "";
+                    void handleUploadSecondSource(f);
+                  }}
+                />
+              </label>
+            </div>
+            <select
+              aria-label="Choisir la Source B"
+              value={rightDatasetId}
+              onChange={(e) => setRightDatasetId(e.target.value)}
+              className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-2 text-xs font-normal text-slate-900"
+            >
+              <option value="">Choisir un deuxième fichier...</option>
+              {datasets.map((d) => (
+                <option key={d.dataset_id} value={d.dataset_id}>
+                  {d.filename} ({d.row_count} lignes)
+                </option>
+              ))}
+            </select>
             <div className="grid gap-2 sm:grid-cols-2">
               <label className="text-xs text-slate-700">
                 Référence
@@ -1227,37 +1289,39 @@ export function ReconcileSourcesPanel({
           </div>
         </div>
 
-        <div className="flex flex-wrap items-end gap-3">
-          <label className="text-xs font-semibold text-slate-700">
-            Tolérance date (jours)
-            <input
-              type="number"
-              min="0"
-              value={dateTol}
-              onChange={(e) => setDateTol(e.target.value)}
-              className="mt-1 block w-28 rounded-lg border border-slate-300 bg-white px-2.5 py-2 text-xs"
-            />
-          </label>
-          <label className="text-xs font-semibold text-slate-700">
-            Tolérance montant
-            <input
-              type="number"
-              min="0"
-              step="0.01"
-              value={amtTol}
-              onChange={(e) => setAmtTol(e.target.value)}
-              className="mt-1 block w-28 rounded-lg border border-slate-300 bg-white px-2.5 py-2 text-xs"
-            />
-          </label>
-          <label className="text-xs font-semibold text-slate-700">
-            Unité
-            <input
-              type="text"
-              value={unit}
-              onChange={(e) => setUnit(e.target.value)}
-              className="mt-1 block w-28 rounded-lg border border-slate-300 bg-white px-2.5 py-2 text-xs"
-            />
-          </label>
+        <div className="flex flex-wrap items-end justify-between gap-3 border-t border-slate-100 pt-3.5">
+          <div className="flex flex-wrap items-end gap-3">
+            <label className="text-xs font-semibold text-slate-700">
+              Tolérance date (jours)
+              <input
+                type="number"
+                min="0"
+                value={dateTol}
+                onChange={(e) => setDateTol(e.target.value)}
+                className="mt-1 block w-28 rounded-lg border border-slate-300 bg-white px-2.5 py-2 text-xs"
+              />
+            </label>
+            <label className="text-xs font-semibold text-slate-700">
+              Tolérance montant
+              <input
+                type="number"
+                min="0"
+                step="0.01"
+                value={amtTol}
+                onChange={(e) => setAmtTol(e.target.value)}
+                className="mt-1 block w-28 rounded-lg border border-slate-300 bg-white px-2.5 py-2 text-xs"
+              />
+            </label>
+            <label className="text-xs font-semibold text-slate-700">
+              Unité
+              <input
+                type="text"
+                value={unit}
+                onChange={(e) => setUnit(e.target.value)}
+                className="mt-1 block w-28 rounded-lg border border-slate-300 bg-white px-2.5 py-2 text-xs"
+              />
+            </label>
+          </div>
           <button
             type="button"
             disabled={loading || !rightDatasetId}
