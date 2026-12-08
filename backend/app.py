@@ -150,7 +150,9 @@ def _safe_dataset_profile(frame: pd.DataFrame) -> dict[str, Any]:
 
     for name in frame.columns:
         series = frame[name]
-        if pd.api.types.is_numeric_dtype(series):
+        if pd.api.types.is_bool_dtype(series):
+            role = "dimension"
+        elif pd.api.types.is_numeric_dtype(series):
             role = "measure"
         elif pd.api.types.is_datetime64_any_dtype(series):
             role = "time"

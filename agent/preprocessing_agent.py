@@ -280,7 +280,9 @@ class PreprocessingAgent:
         numeric_cols = [
             c["name"]
             for c in columns
-            if c.get("role") == "measure" and c["name"] in frame.columns
+            if c.get("role") == "measure"
+            and c["name"] in frame.columns
+            and not pd.api.types.is_bool_dtype(frame[c["name"]])
         ]
         is_time_series = _is_continuous_time_series(frame, profile)
 
@@ -416,7 +418,7 @@ class PreprocessingAgent:
             series = frame[cname]
             role = str(col_meta.get("role") or "dimension")
 
-            if role == "measure":
+            if role == "measure" and not pd.api.types.is_bool_dtype(series):
                 blank_mask = series.isna() | (series.astype(str).str.strip() == "")
                 numeric_series = pd.to_numeric(series, errors="coerce")
                 non_null = numeric_series.dropna()
@@ -469,8 +471,8 @@ class PreprocessingAgent:
                     continue
                 rate_pct = round((missing_cnt / max(1, row_count)) * 100.0, 2)
 
-            if role == "measure" and not pd.to_numeric(series, errors="coerce").dropna().empty:
-                non_null = pd.to_numeric(series, errors="coerce").dropna()
+            if role == "measure" and not pd.api.types.is_bool_dtype(series) and not pd.to_numeric(series, errors="coerce").dropna().empty:
+                non_null = pd.to_numeric(series, errors="coerce").dropna().astype(float)
                 med_val = float(non_null.median())
                 mean_val = float(non_null.mean())
                 skew_raw = float(non_null.skew()) if len(non_null) >= 3 else 0.0
@@ -638,7 +640,9 @@ class PreprocessingAgent:
 
         # 4. Outliers & Edge values on numeric columns
         for cname in numeric_cols:
-            non_null = pd.to_numeric(frame[cname], errors="coerce").dropna()
+            if pd.api.types.is_bool_dtype(frame[cname]):
+                continue
+            non_null = pd.to_numeric(frame[cname], errors="coerce").dropna().astype(float)
             if len(non_null) < 20:
                 continue
             q1 = float(non_null.quantile(0.25))

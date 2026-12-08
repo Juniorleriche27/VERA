@@ -226,3 +226,25 @@ def test_time_interpolation_uses_elapsed_time_preserves_order_and_leaves_edges_m
 
     # Original DataFrame remains completely intact
     pd.testing.assert_frame_equal(df, original_copy)
+
+
+def test_diagnose_handles_boolean_flag_columns_without_quantile_crash():
+    """Regression: boolean flag columns (e.g. *_outlier, *_doublon) must not crash diagnose()."""
+    df = pd.DataFrame(
+        {
+            "Montant": [10.0, 12.0, 11.0, 13.0, 12.0, 11.0, 10.0, 12.0, 11.0, 10.0] * 3,
+            "Montant_outlier": [False, False, True] * 10,
+        }
+    )
+    # Even if an old persisted profile mistakenly marked the boolean column as role='measure'
+    profile = {
+        "columns": [
+            {"name": "Montant", "role": "measure"},
+            {"name": "Montant_outlier", "role": "measure"},
+        ]
+    }
+    agent = PreprocessingAgent()
+    plan = agent.diagnose(df, profile)
+    assert plan["agent"].startswith("SANA")
+    assert all(p["column"] != "Montant_outlier" for p in plan["proposals"])
+
