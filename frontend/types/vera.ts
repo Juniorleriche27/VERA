@@ -444,7 +444,7 @@ export interface CoherenceRuleConfig {
   qty_col: string;
   unit_price_col: string;
   discount_col: string | null;
-  discount_unit: "amount" | "percent";
+  discount_unit: "amount" | "percent" | "ratio";
   net_col: string;
   tolerance: number;
   unit: string;

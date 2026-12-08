@@ -174,6 +174,31 @@ def test_acceptance_2_cross_column_coherence_and_formula_reconstruction():
     )
     assert pct_res["reconstructions"][0]["proposed_value"] == pytest.approx(27000.0)
 
+    # Excel decimal percentage (0.10 = 10%) auto-detected even if discount_unit='percent'
+    df_excel_ratio = pd.DataFrame(
+        {
+            "Quantite": [4.0, 2.0],
+            "Prix_Unitaire": [360.0, 100.0],
+            "Remise_Pct": [0.10, 0.15],
+            "Montant_Net": [1296.0, 170.0],
+        }
+    )
+    ratio_res = evaluate_coherence_rule(
+        df_excel_ratio,
+        {
+            "qty_col": "Quantite",
+            "unit_price_col": "Prix_Unitaire",
+            "discount_col": "Remise_Pct",
+            "discount_unit": "percent",
+            "net_col": "Montant_Net",
+            "tolerance": 0.01,
+            "unit": "F CFA",
+        },
+    )
+    assert ratio_res["consistent_count"] == 2
+    assert ratio_res["inconsistency_count"] == 0
+    assert "format décimal Excel" in ratio_res["formula_fr"]
+
 
 # =============================================================================
 # TEST D'ACCEPTATION 3 : SIMULATION D'IMPACT MÉTIER AVANT VALIDATION

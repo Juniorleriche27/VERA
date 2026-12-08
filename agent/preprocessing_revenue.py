@@ -462,20 +462,23 @@ def detect_coherence_rule_suggestion(
     if discount_col:
         low = discount_col.lower()
         vals = pd.to_numeric(frame[discount_col], errors="coerce").dropna()
-        if "%" in discount_col or "pct" in low or "taux" in low or "pourcent" in low:
-            discount_unit = "percent"
-        elif not vals.empty and float(vals.max()) <= 100.0:
-            # Check which formula fits better on sample rows
-            q = pd.to_numeric(frame[qty_col], errors="coerce")
-            p = pd.to_numeric(frame[unit_price_col], errors="coerce")
-            d = pd.to_numeric(frame[discount_col], errors="coerce")
-            n = pd.to_numeric(frame[net_col], errors="coerce")
-            valid = q.notna() & p.notna() & d.notna() & n.notna() & (d > 0)
-            if bool(valid.any()):
-                err_amt = float((n[valid] - (q[valid] * p[valid] - d[valid])).abs().mean())
-                err_pct = float((n[valid] - (q[valid] * p[valid] * (1.0 - d[valid] / 100.0))).abs().mean())
-                if err_pct < err_amt:
-                    discount_unit = "percent"
+        pos_vals = vals[vals > 0]
+        q = pd.to_numeric(frame[qty_col], errors="coerce")
+        p = pd.to_numeric(frame[unit_price_col], errors="coerce")
+        d = pd.to_numeric(frame[discount_col], errors="coerce")
+        n = pd.to_numeric(frame[net_col], errors="coerce")
+        valid = q.notna() & p.notna() & d.notna() & n.notna() & (d > 0)
+        if bool(valid.any()):
+            err_amt = float((n[valid] - (q[valid] * p[valid] - d[valid])).abs().mean())
+            err_pct = float((n[valid] - (q[valid] * p[valid] * (1.0 - d[valid] / 100.0))).abs().mean())
+            err_ratio = float((n[valid] - (q[valid] * p[valid] * (1.0 - d[valid]))).abs().mean())
+            best_kind = min(
+                [("amount", err_amt), ("percent", err_pct), ("ratio", err_ratio)],
+                key=lambda x: x[1],
+            )[0]
+            discount_unit = best_kind
+        elif "%" in discount_col or "pct" in low or "taux" in low or "pourcent" in low:
+            discount_unit = "ratio" if (not pos_vals.empty and float(pos_vals.max()) <= 1.0) else "percent"
 
     return {
         "rule_type": "line_net_amount",
@@ -498,7 +501,7 @@ def evaluate_coherence_rule(
     unit_price_col = str(rule.get("unit_price_col") or "")
     discount_col = str(rule.get("discount_col") or "").strip() or None
     discount_unit = str(rule.get("discount_unit") or "amount")
-    if discount_unit not in {"amount", "percent"}:
+    if discount_unit not in {"amount", "percent", "ratio"}:
         discount_unit = "amount"
     net_col = str(rule.get("net_col") or "")
     tolerance = float(rule.get("tolerance", 0.01))
@@ -515,8 +518,26 @@ def evaluate_coherence_rule(
     d_s = pd.to_numeric(frame[discount_col], errors="coerce") if discount_col else pd.Series(0.0, index=frame.index)
     n_s = pd.to_numeric(frame[net_col], errors="coerce")
 
+    # Smart Excel percentage auto-calibration: if user chose "percent" but all positive
+    # discounts are in (0, 1] and 1 - d fits observed rows strictly better than 1 - d/100,
+    # treat as Excel decimal ratio (e.g. 0.10 = 10 %).
+    auto_ratio_note = ""
+    if discount_col and discount_unit == "percent":
+        pos_d = d_s.dropna()
+        pos_d = pos_d[pos_d > 0]
+        if not pos_d.empty and float(pos_d.max()) <= 1.0:
+            valid = q_s.notna() & p_s.notna() & d_s.notna() & n_s.notna() & (d_s > 0)
+            if bool(valid.any()):
+                err_pct = float((n_s[valid] - (q_s[valid] * p_s[valid] * (1.0 - d_s[valid] / 100.0))).abs().mean())
+                err_ratio = float((n_s[valid] - (q_s[valid] * p_s[valid] * (1.0 - d_s[valid]))).abs().mean())
+                if err_ratio < err_pct:
+                    discount_unit = "ratio"
+                    auto_ratio_note = " (format décimal Excel 0–1 détecté automatiquement)"
+
     formula_label = (
-        f"« {qty_col} » × « {unit_price_col} » × (1 − « {discount_col} » / 100) = « {net_col} »"
+        f"« {qty_col} » × « {unit_price_col} » × (1 − « {discount_col} ») = « {net_col} »{auto_ratio_note}"
+        if discount_col and discount_unit == "ratio"
+        else f"« {qty_col} » × « {unit_price_col} » × (1 − « {discount_col} » / 100) = « {net_col} »"
         if discount_col and discount_unit == "percent"
         else f"« {qty_col} » × « {unit_price_col} » − « {discount_col} » = « {net_col} »"
         if discount_col
@@ -546,11 +567,12 @@ def evaluate_coherence_rule(
 
         if len(missing_cols) == 0:
             qf, pf, df_val, nf = float(qv), float(pv), float(dv), float(nv)
-            expected = (
-                qf * pf * (1.0 - df_val / 100.0)
-                if discount_col and discount_unit == "percent"
-                else qf * pf - df_val
-            )
+            if discount_col and discount_unit == "ratio":
+                expected = qf * pf * (1.0 - df_val)
+            elif discount_col and discount_unit == "percent":
+                expected = qf * pf * (1.0 - df_val / 100.0)
+            else:
+                expected = qf * pf - df_val
             delta = nf - expected
             if abs(delta) > tolerance:
                 inconsistencies.append(
@@ -575,14 +597,19 @@ def evaluate_coherence_rule(
             proposed: float | None = None
             if target == net_col:
                 qf, pf, df_val = float(qv), float(pv), float(dv)
-                proposed = (
-                    qf * pf * (1.0 - df_val / 100.0)
-                    if discount_col and discount_unit == "percent"
-                    else qf * pf - df_val
-                )
+                if discount_col and discount_unit == "ratio":
+                    proposed = qf * pf * (1.0 - df_val)
+                elif discount_col and discount_unit == "percent":
+                    proposed = qf * pf * (1.0 - df_val / 100.0)
+                else:
+                    proposed = qf * pf - df_val
             elif target == qty_col:
                 pf, df_val, nf = float(pv), float(dv), float(nv)
-                if discount_col and discount_unit == "percent":
+                if discount_col and discount_unit == "ratio":
+                    denom = pf * (1.0 - df_val)
+                    if abs(denom) > 1e-12:
+                        proposed = nf / denom
+                elif discount_col and discount_unit == "percent":
                     denom = pf * (1.0 - df_val / 100.0)
                     if abs(denom) > 1e-12:
                         proposed = nf / denom
@@ -591,7 +618,11 @@ def evaluate_coherence_rule(
                         proposed = (nf + df_val) / pf
             elif target == unit_price_col:
                 qf, df_val, nf = float(qv), float(dv), float(nv)
-                if discount_col and discount_unit == "percent":
+                if discount_col and discount_unit == "ratio":
+                    denom = qf * (1.0 - df_val)
+                    if abs(denom) > 1e-12:
+                        proposed = nf / denom
+                elif discount_col and discount_unit == "percent":
                     denom = qf * (1.0 - df_val / 100.0)
                     if abs(denom) > 1e-12:
                         proposed = nf / denom
@@ -601,7 +632,10 @@ def evaluate_coherence_rule(
             elif discount_col and target == discount_col:
                 qf, pf, nf = float(qv), float(pv), float(nv)
                 gross = qf * pf
-                if discount_unit == "percent":
+                if discount_unit == "ratio":
+                    if abs(gross) > 1e-12:
+                        proposed = 1.0 - (nf / gross)
+                elif discount_unit == "percent":
                     if abs(gross) > 1e-12:
                         proposed = (1.0 - (nf / gross)) * 100.0
                 else:

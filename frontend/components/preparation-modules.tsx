@@ -93,7 +93,7 @@ export function RevenueVerifierPanel({
     sug?.unit_price_col || measureCols[1] || ""
   );
   const [discountCol, setDiscountCol] = useState(sug?.discount_col || "");
-  const [discountUnit, setDiscountUnit] = useState<"amount" | "percent">(
+  const [discountUnit, setDiscountUnit] = useState<"amount" | "percent" | "ratio">(
     sug?.discount_unit || "amount"
   );
   const [netCol, setNetCol] = useState(
@@ -561,12 +561,15 @@ export function RevenueVerifierPanel({
               <select
                 value={discountUnit}
                 onChange={(e) =>
-                  setDiscountUnit(e.target.value as "amount" | "percent")
+                  setDiscountUnit(
+                    e.target.value as "amount" | "percent" | "ratio"
+                  )
                 }
                 className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-2 text-xs text-slate-900"
               >
                 <option value="amount">Montant fixe</option>
-                <option value="percent">Pourcentage (%)</option>
+                <option value="percent">Pourcentage (% · 0 à 100)</option>
+                <option value="ratio">Taux Excel (0 à 1 · ex. 0,10)</option>
               </select>
             </label>
             <label className="text-xs font-semibold text-slate-700">

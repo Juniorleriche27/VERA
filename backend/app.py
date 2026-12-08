@@ -99,7 +99,7 @@ class CoherenceCheckRequest(BaseModel):
     qty_col: str = Field(min_length=1)
     unit_price_col: str = Field(min_length=1)
     discount_col: str | None = None
-    discount_unit: Literal["amount", "percent"] = "amount"
+    discount_unit: Literal["amount", "percent", "ratio"] = "amount"
     net_col: str = Field(min_length=1)
     tolerance: float = 0.01
     unit: str = ""
