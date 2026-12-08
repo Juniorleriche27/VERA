@@ -325,16 +325,22 @@ export function PreparationTab({
       <div className="mx-auto w-full max-w-[1600px] space-y-5 px-4 py-5 sm:px-6 lg:px-7">
         {/* Agent Header Panel */}
         <section className="card overflow-hidden">
-          <div className="panel-header flex flex-wrap items-center justify-between gap-3 px-5 py-3.5">
-            <div className="flex items-center gap-2.5">
-              <div className="flex size-9 items-center justify-center rounded-xl bg-gradient-to-br from-[#2563EB] to-[#1D4ED8] text-white shadow-xs">
-                <Wand2 size={17} aria-hidden="true" />
+          <div className="panel-header flex flex-col gap-3 px-5 py-3.5 lg:flex-row lg:items-center lg:justify-between">
+            <div className="flex min-w-0 items-center gap-3">
+              <div className="flex size-10 shrink-0 items-center justify-center rounded-xl bg-gradient-to-br from-[#2563EB] to-[#1D4ED8] text-white shadow-xs">
+                <Wand2 size={18} aria-hidden="true" />
               </div>
-              <div>
-                <h1 className="text-sm font-bold text-slate-950 sm:text-base">
-                  SANA — Agent de préparation et de contrôle des données
-                </h1>
-                <p className="text-xs text-slate-600">
+              <div className="min-w-0">
+                <div className="flex flex-wrap items-center gap-2">
+                  <h1 className="text-sm font-bold text-slate-950 sm:text-base">
+                    SANA — Agent de préparation et de contrôle des données
+                  </h1>
+                  <span className="inline-flex items-center gap-1 rounded-full border border-blue-200 bg-blue-50 px-2.5 py-0.5 text-[11px] font-semibold text-[#1D4ED8]">
+                    <ShieldCheck size={12} aria-hidden="true" />
+                    <span>Validation humaine · Réversible</span>
+                  </span>
+                </div>
+                <p className="mt-0.5 truncate text-xs text-slate-600">
                   Analyse structurelle dédiée de{" "}
                   <strong className="text-slate-900">{dataset.filename}</strong>
                   {dataset.sheet_name ? ` (${dataset.sheet_name})` : ""}
@@ -342,17 +348,13 @@ export function PreparationTab({
               </div>
             </div>
 
-            <div className="flex flex-wrap items-center gap-2">
-              <span className="inline-flex items-center gap-1.5 rounded-full border border-blue-200 bg-blue-50 px-3 py-1 text-xs font-semibold text-[#1D4ED8]">
-                <ShieldCheck size={14} aria-hidden="true" />
-                <span>Validation humaine requise · Réversible</span>
-              </span>
+            <div className="flex shrink-0 flex-wrap items-center justify-end gap-2">
               {(plan?.has_backup || applyReport?.has_backup) && (
                 <button
                   type="button"
                   disabled={restoring || applying}
                   onClick={() => void handleRestoreRaw()}
-                  className="inline-flex min-h-[40px] items-center gap-1.5 rounded-lg border border-amber-300 bg-amber-50 px-3 text-xs font-semibold text-amber-900 transition hover:bg-amber-100 disabled:opacity-50 motion-reduce:transition-none"
+                  className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg border border-amber-300 bg-amber-50 px-3 text-xs font-semibold text-amber-900 transition hover:bg-amber-100 disabled:opacity-50 motion-reduce:transition-none"
                 >
                   <Undo2 size={14} aria-hidden="true" />
                   <span>
@@ -360,12 +362,12 @@ export function PreparationTab({
                   </span>
                 </button>
               )}
-              {plan && plan.proposals.length > 0 && (
+              {subView === "cleaning" && plan && plan.proposals.length > 0 && (
                 <>
                   <button
                     type="button"
                     onClick={approveAllRecommended}
-                    className="inline-flex min-h-[40px] items-center gap-1.5 rounded-lg bg-[#2563EB] px-3.5 text-xs font-semibold text-white transition hover:bg-[#1D4ED8] motion-reduce:transition-none"
+                    className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg bg-[#2563EB] px-3.5 text-xs font-semibold text-white transition hover:bg-[#1D4ED8] motion-reduce:transition-none"
                   >
                     <CheckCheck size={14} aria-hidden="true" />
                     <span>Tout approuver</span>
@@ -373,7 +375,7 @@ export function PreparationTab({
                   <button
                     type="button"
                     onClick={resetAllDecisions}
-                    className="inline-flex min-h-[40px] items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 text-xs font-semibold text-slate-700 transition hover:border-slate-400 hover:bg-slate-50 motion-reduce:transition-none"
+                    className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 text-xs font-semibold text-slate-700 transition hover:border-slate-400 hover:bg-slate-50 motion-reduce:transition-none"
                   >
                     <RotateCcw size={13} aria-hidden="true" />
                     <span>Réinitialiser</span>
@@ -409,10 +411,10 @@ export function PreparationTab({
 
             {plan && !loading && (
               <>
-                {/* Sub-navigation parcours Préparation */}
+                {/* Sub-navigation parcours Préparation (répartition égale sur 100 % de la largeur) */}
                 <nav
                   aria-label="Parcours de préparation"
-                  className="flex flex-wrap gap-1.5 rounded-xl border border-slate-200 bg-slate-100/80 p-1.5"
+                  className="grid grid-cols-2 gap-1.5 rounded-xl border border-slate-200 bg-slate-100/90 p-1.5 sm:grid-cols-3 lg:grid-cols-5"
                 >
                   {(
                     [
@@ -437,10 +439,10 @@ export function PreparationTab({
                       key={item.id}
                       type="button"
                       onClick={() => setSubView(item.id)}
-                      className={`min-h-[38px] rounded-lg px-3.5 text-xs font-semibold transition motion-reduce:transition-none ${
+                      className={`flex min-h-[40px] w-full items-center justify-center rounded-lg px-3 text-center text-xs font-semibold transition motion-reduce:transition-none ${
                         subView === item.id
                           ? "bg-[#2563EB] text-white shadow-xs"
-                          : "text-slate-700 hover:bg-white hover:text-slate-950"
+                          : "bg-white/60 text-slate-700 hover:bg-white hover:text-slate-950"
                       }`}
                     >
                       {item.label}

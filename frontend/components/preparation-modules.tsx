@@ -68,9 +68,13 @@ export function RevenueVerifierPanel({
     gran?.proposed_granularity || "invoice_line"
   );
   const [docKey, setDocKey] = useState(gran?.primary_key || "");
-  const [amountCol, setAmountCol] = useState(
-    gran?.amount_analyses?.[0]?.column || measureCols[0] || allCols[0] || ""
-  );
+  const defaultAmountCol =
+    gran?.amount_analyses?.[0]?.column ||
+    measureCols.find((c) => /montant|total|chiffre|amount|revenue|ttc|net|ca$/i.test(c)) ||
+    measureCols[0] ||
+    allCols[0] ||
+    "";
+  const [amountCol, setAmountCol] = useState(defaultAmountCol);
   const [amountScope, setAmountScope] = useState<"invoice_total" | "line_item">(
     gran?.amount_analyses?.[0]?.suggested_scope === "invoice_total"
       ? "invoice_total"
@@ -406,7 +410,19 @@ export function RevenueVerifierPanel({
             </label>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2">
+          <div className="flex flex-wrap items-center justify-between gap-3 border-t border-slate-100 pt-3.5">
+            {onSaveRule ? (
+              <button
+                type="button"
+                onClick={() => void handleQuickSaveGranularityRule()}
+                className="inline-flex min-h-[40px] items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3.5 text-xs font-semibold text-slate-800 transition hover:bg-slate-50 motion-reduce:transition-none"
+              >
+                <BookmarkCheck size={14} />
+                <span>Mémoriser cette règle</span>
+              </button>
+            ) : (
+              <span />
+            )}
             <button
               type="button"
               disabled={granLoading || !amountCol}
@@ -420,16 +436,6 @@ export function RevenueVerifierPanel({
               )}
               <span>Confirmer la granularité et calculer le total</span>
             </button>
-            {onSaveRule && (
-              <button
-                type="button"
-                onClick={() => void handleQuickSaveGranularityRule()}
-                className="inline-flex min-h-[40px] items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3.5 text-xs font-semibold text-slate-800 transition hover:bg-slate-50 motion-reduce:transition-none"
-              >
-                <BookmarkCheck size={14} />
-                <span>Mémoriser cette règle</span>
-              </button>
-            )}
           </div>
 
           {granResult && (
@@ -591,21 +597,8 @@ export function RevenueVerifierPanel({
             </label>
           </div>
 
-          <div className="flex flex-wrap items-center gap-3">
-            <button
-              type="button"
-              disabled={coherenceLoading || !currentCoherenceRule}
-              onClick={() => void runCoherenceCheck()}
-              className="inline-flex min-h-[40px] items-center gap-2 rounded-lg bg-[#2563EB] px-4 text-xs font-semibold text-white transition hover:bg-[#1D4ED8] disabled:opacity-50 motion-reduce:transition-none"
-            >
-              {coherenceLoading ? (
-                <Loader2 size={14} className="animate-spin" />
-              ) : (
-                <Calculator size={14} />
-              )}
-              <span>Vérifier la cohérence</span>
-            </button>
-            {coherenceRes && coherenceRes.reconstruction_count > 0 && (
+          <div className="flex flex-wrap items-center justify-between gap-3 border-t border-slate-100 pt-3.5">
+            {coherenceRes && coherenceRes.reconstruction_count > 0 ? (
               <label className="inline-flex items-center gap-2 text-xs font-medium text-slate-700">
                 <input
                   type="checkbox"
@@ -620,7 +613,24 @@ export function RevenueVerifierPanel({
                   simulation
                 </span>
               </label>
+            ) : (
+              <p className="text-xs text-slate-500">
+                Signale chaque écart dans l&apos;unité du fichier et propose une reconstruction si une seule composante manque.
+              </p>
             )}
+            <button
+              type="button"
+              disabled={coherenceLoading || !currentCoherenceRule}
+              onClick={() => void runCoherenceCheck()}
+              className="inline-flex min-h-[40px] items-center gap-2 rounded-lg bg-[#2563EB] px-4 text-xs font-semibold text-white transition hover:bg-[#1D4ED8] disabled:opacity-50 motion-reduce:transition-none"
+            >
+              {coherenceLoading ? (
+                <Loader2 size={14} className="animate-spin" />
+              ) : (
+                <Calculator size={14} />
+              )}
+              <span>Vérifier la cohérence</span>
+            </button>
           </div>
 
           {coherenceRes && (
@@ -686,35 +696,42 @@ export function RevenueVerifierPanel({
           </span>
         </div>
         <div className="space-y-4 p-5">
-          <div className="flex flex-wrap items-center gap-3">
-            <button
-              type="button"
-              disabled={simLoading}
-              onClick={() => void runSimulation()}
-              className="inline-flex min-h-[40px] items-center gap-2 rounded-lg bg-slate-900 px-4 text-xs font-semibold text-white transition hover:bg-slate-800 disabled:opacity-50 motion-reduce:transition-none"
-            >
-              {simLoading ? (
-                <Loader2 size={14} className="animate-spin" />
-              ) : (
-                <Play size={14} />
-              )}
-              <span>Simuler le plan complet</span>
-            </button>
-            {simResult && (
+          <div className="flex flex-wrap items-center justify-between gap-3 border-t border-slate-100 pt-3.5">
+            <p className="text-xs text-slate-600">
+              {approvedActions.length > 0
+                ? `${approvedActions.length} action(s) approuvée(s) dans Nettoyage & Qualité prête(s) à être simulée(s).`
+                : "Simule l'évolution des indicateurs métier (CA, lignes, documents, clients) avant toute modification."}
+            </p>
+            <div className="flex flex-wrap items-center gap-2">
               <button
                 type="button"
-                disabled={applying}
-                onClick={() => void handleConfirmApply()}
-                className="inline-flex min-h-[40px] items-center gap-2 rounded-lg bg-emerald-600 px-4 text-xs font-semibold text-white transition hover:bg-emerald-700 disabled:opacity-50 motion-reduce:transition-none"
+                disabled={simLoading}
+                onClick={() => void runSimulation()}
+                className="inline-flex min-h-[40px] items-center gap-2 rounded-lg bg-slate-900 px-4 text-xs font-semibold text-white transition hover:bg-slate-800 disabled:opacity-50 motion-reduce:transition-none"
               >
-                {applying ? (
+                {simLoading ? (
                   <Loader2 size={14} className="animate-spin" />
                 ) : (
-                  <ShieldCheck size={14} />
+                  <Play size={14} />
                 )}
-                <span>Valider et appliquer exactement cet aperçu</span>
+                <span>Simuler le plan complet</span>
               </button>
-            )}
+              {simResult && (
+                <button
+                  type="button"
+                  disabled={applying}
+                  onClick={() => void handleConfirmApply()}
+                  className="inline-flex min-h-[40px] items-center gap-2 rounded-lg bg-emerald-600 px-4 text-xs font-semibold text-white transition hover:bg-emerald-700 disabled:opacity-50 motion-reduce:transition-none"
+                >
+                  {applying ? (
+                    <Loader2 size={14} className="animate-spin" />
+                  ) : (
+                    <ShieldCheck size={14} />
+                  )}
+                  <span>Valider et appliquer exactement cet aperçu</span>
+                </button>
+              )}
+            </div>
           </div>
 
           {simResult && (
