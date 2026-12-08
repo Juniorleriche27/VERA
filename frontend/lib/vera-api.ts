@@ -3,15 +3,22 @@ import type {
   AnalysisEvent,
   AnalysisResponse,
   AuthIdentity,
+  CoherenceCheckResponse,
+  CoherenceRuleConfig,
   DatasetListItem,
   DatasetOverviewResponse,
   DatasetPreview,
   DatasetUploadResponse,
+  GranularitySummaryResponse,
+  ImputationBenchmarkResponse,
   PreprocessingApplyResponse,
   PreprocessingPlanResponse,
+  PreprocessingSimulationResponse,
+  ReconciliationResponse,
   StudioCatalogResponse,
   StudioRunResult,
   V1StatusResponse,
+  WorkspaceRuleItem,
 } from "@/types/vera";
 
 export const API_BASE_URL = (
@@ -230,21 +237,163 @@ export const veraApi = {
 
   getStudioCatalog: () => requestJson<StudioCatalogResponse>("/v1/studio/catalog"),
 
-  getPreprocessingPlan: (datasetId: string) =>
-    requestJson<PreprocessingPlanResponse>(
-      `/v1/datasets/${encodeURIComponent(datasetId)}/preprocessing/plan`
+  getPreprocessingPlan: (
+    datasetId: string,
+    opts?: { workspace_id?: string; file_type?: string }
+  ) => {
+    const params = new URLSearchParams();
+    if (opts?.workspace_id) params.set("workspace_id", opts.workspace_id);
+    if (opts?.file_type) params.set("file_type", opts.file_type);
+    const qs = params.toString() ? `?${params.toString()}` : "";
+    return requestJson<PreprocessingPlanResponse>(
+      `/v1/datasets/${encodeURIComponent(datasetId)}/preprocessing/plan${qs}`
+    );
+  },
+
+  checkGranularity: (
+    datasetId: string,
+    payload: {
+      granularity: string;
+      amount_column: string;
+      amount_scope: "invoice_total" | "line_item";
+      document_key?: string | null;
+      unit?: string;
+    }
+  ) =>
+    requestJson<GranularitySummaryResponse>(
+      `/v1/datasets/${encodeURIComponent(datasetId)}/preprocessing/granularity`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      }
+    ),
+
+  checkCoherence: (datasetId: string, rule: CoherenceRuleConfig) =>
+    requestJson<CoherenceCheckResponse>(
+      `/v1/datasets/${encodeURIComponent(datasetId)}/preprocessing/coherence`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(rule),
+      }
+    ),
+
+  simulatePreprocessingPlan: (
+    datasetId: string,
+    payload: {
+      actions: { column: string | null; method: string; rule?: Record<string, unknown> }[];
+      granularity_config?: Record<string, unknown> | null;
+      coherence_rule?: Record<string, unknown> | null;
+      rule_versions_used?: Record<string, unknown>[];
+    }
+  ) =>
+    requestJson<PreprocessingSimulationResponse>(
+      `/v1/datasets/${encodeURIComponent(datasetId)}/preprocessing/simulate`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      }
+    ),
+
+  benchmarkImputation: (
+    datasetId: string,
+    payload: {
+      target_col: string;
+      group_col?: string | null;
+      seed?: number;
+      forecast_mode?: boolean;
+      unit?: string;
+    }
+  ) =>
+    requestJson<ImputationBenchmarkResponse>(
+      `/v1/datasets/${encodeURIComponent(datasetId)}/preprocessing/benchmark`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      }
+    ),
+
+  reconcileSources: (payload: {
+    left_dataset_id: string;
+    right_dataset_id: string;
+    left_mapping: Record<string, string | null>;
+    right_mapping: Record<string, string | null>;
+    date_tolerance_days: number;
+    amount_tolerance: number;
+    unit?: string;
+  }) =>
+    requestJson<ReconciliationResponse>("/v1/reconcile", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    }),
+
+  listWorkspaceRules: (workspaceId: string, fileType?: string) => {
+    const qs = fileType ? `?file_type=${encodeURIComponent(fileType)}` : "";
+    return requestJson<{ workspace_id: string; rules: WorkspaceRuleItem[] }>(
+      `/v1/workspaces/${encodeURIComponent(workspaceId)}/rules${qs}`
+    );
+  },
+
+  saveWorkspaceRule: (
+    workspaceId: string,
+    payload: {
+      rule_id?: string;
+      file_type: string;
+      name: string;
+      rule_type: "granularity" | "coherence" | "column_roles" | "composite_key" | "reconciliation";
+      config: Record<string, unknown>;
+      change_note?: string;
+      active?: boolean;
+    }
+  ) =>
+    requestJson<{ rule: WorkspaceRuleItem }>(
+      `/v1/workspaces/${encodeURIComponent(workspaceId)}/rules`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      }
+    ),
+
+  setWorkspaceRuleActive: (workspaceId: string, ruleId: string, active: boolean) =>
+    requestJson<{ rule: WorkspaceRuleItem }>(
+      `/v1/workspaces/${encodeURIComponent(workspaceId)}/rules/${encodeURIComponent(ruleId)}`,
+      {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ active }),
+      }
+    ),
+
+  getWorkspaceRuleHistory: (workspaceId: string, ruleId: string) =>
+    requestJson<{
+      workspace_id: string;
+      rule_id: string;
+      versions: { version_id: string; version: number; change_note: string; created_at: string; config: Record<string, unknown> }[];
+    }>(
+      `/v1/workspaces/${encodeURIComponent(workspaceId)}/rules/${encodeURIComponent(ruleId)}/history`
     ),
 
   applyPreprocessingPlan: (
     datasetId: string,
-    actions: { column: string | null; method: string }[]
+    actions: { column: string | null; method: string; rule?: Record<string, unknown> }[],
+    extras?: {
+      granularity_config?: Record<string, unknown> | null;
+      coherence_rule?: Record<string, unknown> | null;
+      rule_versions_used?: Record<string, unknown>[];
+      expected_preview_token?: string | null;
+    }
   ) =>
     requestJson<PreprocessingApplyResponse>(
       `/v1/datasets/${encodeURIComponent(datasetId)}/preprocessing/apply`,
       {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ actions }),
+        body: JSON.stringify({ actions, ...(extras || {}) }),
       }
     ),
 

@@ -19,6 +19,12 @@ import {
   Wand2,
   XCircle,
 } from "lucide-react";
+import {
+  ImputationBenchmarkPanel,
+  ReconcileSourcesPanel,
+  RevenueVerifierPanel,
+  WorkspaceRulesPanel,
+} from "@/components/preparation-modules";
 import { triggerFileDownload } from "@/lib/notebook-export";
 import { readableError, veraApi } from "@/lib/vera-api";
 import type {
@@ -127,11 +133,17 @@ export function PreparationTab({
   const [applyReport, setApplyReport] = useState<
     PreprocessingApplyResponse["report"] | null
   >(null);
+  const [subView, setSubView] = useState<
+    "revenue" | "cleaning" | "benchmark" | "reconcile" | "rules"
+  >("revenue");
+  const [workspaceId, setWorkspaceId] = useState("entreprise-defaut");
 
   const fetchPlan = useCallback(async () => {
     setLoading(true);
     try {
-      const res = await veraApi.getPreprocessingPlan(dataset.dataset_id);
+      const res = await veraApi.getPreprocessingPlan(dataset.dataset_id, {
+        workspace_id: workspaceId,
+      });
       setPlan(res);
       setError(null);
       const initMethods: Record<string, string> = {};
@@ -147,12 +159,12 @@ export function PreparationTab({
     } finally {
       setLoading(false);
     }
-  }, [dataset.dataset_id]);
+  }, [dataset.dataset_id, workspaceId]);
 
   useEffect(() => {
     let active = true;
     void veraApi
-      .getPreprocessingPlan(dataset.dataset_id)
+      .getPreprocessingPlan(dataset.dataset_id, { workspace_id: workspaceId })
       .then((res) => {
         if (!active) return;
         setPlan(res);
@@ -176,7 +188,53 @@ export function PreparationTab({
     return () => {
       active = false;
     };
-  }, [dataset.dataset_id, dataset.sheet_name]);
+  }, [dataset.dataset_id, dataset.sheet_name, workspaceId]);
+
+  const approvedActionsList = useMemo(
+    () =>
+      (plan?.proposals || [])
+        .filter((p) => decisions[p.id] === "approved")
+        .map((p) => ({
+          column: p.column,
+          method: selectedMethods[p.id] || p.recommended_method,
+        })),
+    [plan, decisions, selectedMethods]
+  );
+
+  async function handleApplyWithContext(extras: {
+    extraActions?: { column: string | null; method: string; rule?: Record<string, unknown> }[];
+    granularity_config?: Record<string, unknown> | null;
+    coherence_rule?: Record<string, unknown> | null;
+    expected_preview_token?: string | null;
+  }) {
+    if (!plan || applying) return;
+    const actions = [...approvedActionsList, ...(extras.extraActions || [])];
+    if (actions.length === 0) return;
+    setApplying(true);
+    setError(null);
+    try {
+      const ruleVersionsUsed = (plan.workspace_rules?.recognized || []).map(
+        (r) => ({ rule_id: r.rule_id, name: r.name, version: r.version })
+      );
+      const res = await veraApi.applyPreprocessingPlan(
+        dataset.dataset_id,
+        actions,
+        {
+          granularity_config: extras.granularity_config,
+          coherence_rule: extras.coherence_rule,
+          expected_preview_token: extras.expected_preview_token,
+          rule_versions_used: ruleVersionsUsed,
+        }
+      );
+      setApplyReport(res.report);
+      await onDatasetUpdated?.(res.dataset);
+      await fetchPlan();
+    } catch (err: unknown) {
+      setError(readableError(err));
+    } finally {
+      setApplying(false);
+    }
+  }
 
   async function handleApplyApprovedPlan() {
     if (!plan || applying) return;
@@ -351,6 +409,79 @@ export function PreparationTab({
 
             {plan && !loading && (
               <>
+                {/* Sub-navigation parcours Préparation */}
+                <nav
+                  aria-label="Parcours de préparation"
+                  className="flex flex-wrap gap-1.5 rounded-xl border border-slate-200 bg-slate-100/80 p-1.5"
+                >
+                  {(
+                    [
+                      { id: "revenue", label: "Vérifier mon chiffre d'affaires" },
+                      {
+                        id: "cleaning",
+                        label: `Nettoyage & Qualité (${stats.total})`,
+                      },
+                      { id: "benchmark", label: "Comparer les imputations" },
+                      { id: "reconcile", label: "Rapprocher deux sources" },
+                      {
+                        id: "rules",
+                        label: `Règles mémorisées${
+                          (plan.workspace_rules?.suspended_count || 0) > 0
+                            ? ` (${plan.workspace_rules!.suspended_count} alerte)`
+                            : ""
+                        }`,
+                      },
+                    ] as const
+                  ).map((item) => (
+                    <button
+                      key={item.id}
+                      type="button"
+                      onClick={() => setSubView(item.id)}
+                      className={`min-h-[38px] rounded-lg px-3.5 text-xs font-semibold transition motion-reduce:transition-none ${
+                        subView === item.id
+                          ? "bg-[#2563EB] text-white shadow-xs"
+                          : "text-slate-700 hover:bg-white hover:text-slate-950"
+                      }`}
+                    >
+                      {item.label}
+                    </button>
+                  ))}
+                </nav>
+
+                {subView === "revenue" && (
+                  <RevenueVerifierPanel
+                    dataset={dataset}
+                    plan={plan}
+                    approvedActions={approvedActionsList}
+                    onApplyWithContext={handleApplyWithContext}
+                    onSaveRule={async (payload) => {
+                      await veraApi.saveWorkspaceRule(workspaceId, {
+                        file_type: "ventes",
+                        ...payload,
+                      });
+                      await fetchPlan();
+                    }}
+                  />
+                )}
+
+                {subView === "benchmark" && (
+                  <ImputationBenchmarkPanel dataset={dataset} />
+                )}
+
+                {subView === "reconcile" && (
+                  <ReconcileSourcesPanel dataset={dataset} />
+                )}
+
+                {subView === "rules" && (
+                  <WorkspaceRulesPanel
+                    workspaceId={workspaceId}
+                    plan={plan}
+                    onWorkspaceChange={setWorkspaceId}
+                  />
+                )}
+
+                {subView === "cleaning" && (
+                  <>
                 <p className="text-sm font-medium text-slate-800">
                   {plan.summary_fr}
                 </p>
@@ -389,6 +520,8 @@ export function PreparationTab({
                     </dd>
                   </div>
                 </dl>
+                  </>
+                )}
               </>
             )}
           </div>
@@ -495,7 +628,7 @@ export function PreparationTab({
         )}
 
         {/* Empty / Clean state */}
-        {plan && !loading && plan.proposals.length === 0 && (
+        {subView === "cleaning" && plan && !loading && plan.proposals.length === 0 && (
           <section className="card p-8 text-center">
             <CheckCircle2
               size={32}
@@ -512,7 +645,7 @@ export function PreparationTab({
         )}
 
         {/* Proposals List */}
-        {plan && !loading && plan.proposals.length > 0 && (
+        {subView === "cleaning" && plan && !loading && plan.proposals.length > 0 && (
           <div className="space-y-4">
             {plan.proposals.map((prop) => {
               const decision = decisions[prop.id] || "pending";

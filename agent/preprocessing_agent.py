@@ -19,6 +19,16 @@ import numpy as np
 import pandas as pd
 
 
+from agent.preprocessing_revenue import (
+    compute_business_kpis,
+    compute_preview_token,
+    detect_coherence_rule_suggestion,
+    diagnose_granularity,
+    evaluate_coherence_rule,
+    evaluate_workspace_rules,
+)
+
+
 _ID_COL_RE = re.compile(
     r"(?:^id$|^id[_\s]|_id$|^code[_\s]|_code$|^ref[_\s]|_ref$|^num[_\s]|^numero[_\s]|^numéro[_\s])",
     re.IGNORECASE,
@@ -261,6 +271,8 @@ class PreprocessingAgent:
         self,
         frame: pd.DataFrame,
         profile: Mapping[str, Any],
+        *,
+        workspace_rules: Sequence[Mapping[str, Any]] | None = None,
     ) -> dict[str, Any]:
         row_count = int(len(frame))
         col_count = int(len(frame.columns))
@@ -768,6 +780,14 @@ class PreprocessingAgent:
             )
         )
 
+        granularity_diag = diagnose_granularity(frame, profile)
+        coherence_suggestion = detect_coherence_rule_suggestion(frame, profile)
+        rules_eval = (
+            evaluate_workspace_rules(frame, profile, workspace_rules)
+            if workspace_rules is not None
+            else {"recognized": [], "suspended": [], "recognized_count": 0, "suspended_count": 0}
+        )
+
         return {
             "agent": self.agent_name,
             "version": self.version,
@@ -778,6 +798,9 @@ class PreprocessingAgent:
                 "is_continuous_time_series": is_time_series,
                 "numeric_column_count": len(numeric_cols),
             },
+            "granularity": granularity_diag,
+            "coherence_suggestion": coherence_suggestion,
+            "workspace_rules": rules_eval,
             "counts": {
                 "total": len(proposals),
                 "high": high_count,
@@ -788,14 +811,90 @@ class PreprocessingAgent:
             "proposals": proposals,
         }
 
+    def simulate(
+        self,
+        frame: pd.DataFrame,
+        profile: Mapping[str, Any],
+        actions: Sequence[Mapping[str, Any]],
+        *,
+        granularity_config: Mapping[str, Any] | None = None,
+        coherence_rule: Mapping[str, Any] | None = None,
+        rule_versions_used: Sequence[Mapping[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        """Simulate the exact ordered plan using apply() without mutating the source DataFrame."""
+        _, report = self.apply(
+            frame,
+            profile,
+            actions,
+            granularity_config=granularity_config,
+            coherence_rule=coherence_rule,
+            rule_versions_used=rule_versions_used,
+        )
+        before_kpis = {k["key"]: k for k in report["business_kpis_before"]}
+        kpi_deltas: list[dict[str, Any]] = []
+        for after_kpi in report["business_kpis_after"]:
+            b = before_kpis.get(after_kpi["key"])
+            b_val = b["value"] if b else None
+            a_val = after_kpi["value"]
+            delta = (
+                round(float(a_val) - float(b_val), 2)
+                if isinstance(b_val, (int, float)) and isinstance(a_val, (int, float))
+                else 0.0
+            )
+            kpi_deltas.append(
+                {
+                    "key": after_kpi["key"],
+                    "label": after_kpi["label"],
+                    "before_value": b_val,
+                    "before_formatted": b["formatted"] if b else "—",
+                    "after_value": a_val,
+                    "after_formatted": after_kpi["formatted"],
+                    "delta": delta,
+                    "unit": after_kpi.get("unit", ""),
+                    "formula_fr": after_kpi["formula_fr"],
+                    "aggregation_level_fr": after_kpi["aggregation_level_fr"],
+                }
+            )
+        total_cells_changed = sum(int(s.get("cells_changed", 0)) for s in report["steps"])
+        rows_delta = int(report["after"]["row_count"]) - int(report["before"]["row_count"])
+        return {
+            "mode": "simulation",
+            "preview_token": report["preview_token"],
+            "before": report["before"],
+            "after": report["after"],
+            "rows_delta": rows_delta,
+            "total_cells_changed": total_cells_changed,
+            "steps": report["steps"],
+            "business_kpis_before": report["business_kpis_before"],
+            "business_kpis_after": report["business_kpis_after"],
+            "kpi_deltas": kpi_deltas,
+            "rule_versions_used": report["rule_versions_used"],
+            "summary_fr": (
+                f"Simulation terminée ({len(report['steps'])} action(s)) : "
+                f"{report['before']['row_count']} → {report['after']['row_count']} ligne(s), "
+                f"{total_cells_changed} cellule(s) modifiée(s) ou marquée(s). "
+                "Aucune modification n'a encore été enregistrée."
+            ),
+        }
+
     def apply(
         self,
         frame: pd.DataFrame,
         profile: Mapping[str, Any],
         actions: Sequence[Mapping[str, Any]],
+        *,
+        granularity_config: Mapping[str, Any] | None = None,
+        coherence_rule: Mapping[str, Any] | None = None,
+        rule_versions_used: Sequence[Mapping[str, Any]] | None = None,
+        expected_preview_token: str | None = None,
     ) -> tuple[pd.DataFrame, dict[str, Any]]:
         """Deterministically execute an explicitly user-approved preprocessing plan."""
+        preview_token = compute_preview_token(
+            frame, actions, granularity_config=granularity_config, coherence_rule=coherence_rule
+        )
+        preview_recomputed = bool(expected_preview_token and expected_preview_token != preview_token)
         before = _snapshot_metrics(frame)
+        business_kpis_before = compute_business_kpis(frame, profile, granularity_config=granularity_config)
         df = frame.copy(deep=True)
         cols_meta = profile.get("columns") or []
         time_col = next(
@@ -815,8 +914,32 @@ class PreprocessingAgent:
             rows_before = int(len(df))
             cells_changed = 0
             summary_fr = ""
+            provenance = "structural"
 
-            if method == "drop_exact_duplicates":
+            if method == "reconstruct_by_formula":
+                rule_cfg = raw_act.get("rule") or coherence_rule
+                if isinstance(rule_cfg, Mapping):
+                    eval_res = evaluate_coherence_rule(df, rule_cfg)
+                    recs = eval_res["reconstructions"]
+                    applied_recs = 0
+                    for rec in recs:
+                        tcol = rec["target_column"]
+                        ridx = rec["row_index"]
+                        if tcol in df.columns and ridx in df.index:
+                            if not pd.api.types.is_numeric_dtype(df[tcol]):
+                                df[tcol] = pd.to_numeric(df[tcol], errors="coerce")
+                            df.at[ridx, tcol] = float(rec["proposed_value"])
+                            applied_recs += 1
+                    cells_changed = applied_recs
+                    provenance = "formula"
+                    und_n = eval_res["undetermined_count"]
+                    extra_und = f" ({und_n} ligne(s) indéterminée(s) conservée(s) vide(s))" if und_n > 0 else ""
+                    summary_fr = (
+                        f"{applied_recs} valeur(s) reconstruite(s) par formule déterministe "
+                        f"({eval_res['formula_fr']}){extra_und}."
+                    )
+
+            elif method == "drop_exact_duplicates":
                 df = df.drop_duplicates(keep="first").reset_index(drop=True)
                 removed = rows_before - int(len(df))
                 summary_fr = f"{removed} doublon(s) exact(s) supprimé(s)."
@@ -981,10 +1104,20 @@ class PreprocessingAgent:
                         summary_fr = f"{removed} ligne(s) à 0,00 exclue(s) sur « {col_name} »."
 
             if summary_fr:
+                if method in {
+                    "impute_median",
+                    "impute_mean",
+                    "linear_interpolation",
+                    "knn_imputation",
+                    "impute_mode",
+                    "replace_zero_with_median",
+                }:
+                    provenance = "statistical"
                 steps.append(
                     {
                         "column": col_name,
                         "method": method,
+                        "provenance": provenance,
                         "rows_before": rows_before,
                         "rows_after": int(len(df)),
                         "cells_changed": cells_changed,
@@ -993,8 +1126,15 @@ class PreprocessingAgent:
                 )
 
         after = _snapshot_metrics(df)
+        business_kpis_after = compute_business_kpis(df, profile, granularity_config=granularity_config)
+        versions_log = [dict(rv) for rv in (rule_versions_used or [])]
         digest_input = json.dumps(
-            {"before": before, "after": after, "steps": steps},
+            {
+                "before": before,
+                "after": after,
+                "steps": steps,
+                "rule_versions_used": versions_log,
+            },
             sort_keys=True,
             ensure_ascii=False,
         ).encode("utf-8")
@@ -1004,8 +1144,13 @@ class PreprocessingAgent:
             "agent": self.agent_name,
             "version": self.version,
             "pipeline_hash": pipeline_hash,
+            "preview_token": preview_token,
+            "preview_recomputed": preview_recomputed,
             "before": before,
             "after": after,
+            "business_kpis_before": business_kpis_before,
+            "business_kpis_after": business_kpis_after,
+            "rule_versions_used": versions_log,
             "steps": steps,
             "applied_count": len(steps),
         }

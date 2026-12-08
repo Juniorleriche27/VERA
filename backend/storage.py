@@ -7,6 +7,7 @@ from pathlib import Path
 import sqlite3
 from threading import Lock
 from typing import Any
+from uuid import uuid4
 
 import pandas as pd
 
@@ -73,6 +74,30 @@ class VeraStore:
                 );
                 CREATE INDEX IF NOT EXISTS idx_analyses_owner ON analyses(owner_id, created_at DESC);
                 CREATE INDEX IF NOT EXISTS idx_analyses_dataset ON analyses(dataset_id, created_at DESC);
+
+                CREATE TABLE IF NOT EXISTS workspace_rules (
+                    rule_id TEXT PRIMARY KEY,
+                    workspace_id TEXT NOT NULL,
+                    file_type TEXT NOT NULL DEFAULT 'general',
+                    name TEXT NOT NULL,
+                    rule_type TEXT NOT NULL,
+                    config_json TEXT NOT NULL,
+                    active INTEGER NOT NULL DEFAULT 1,
+                    current_version INTEGER NOT NULL DEFAULT 1,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_rules_workspace ON workspace_rules(workspace_id, file_type, active);
+
+                CREATE TABLE IF NOT EXISTS workspace_rule_versions (
+                    version_id TEXT PRIMARY KEY,
+                    rule_id TEXT NOT NULL,
+                    version INTEGER NOT NULL,
+                    config_json TEXT NOT NULL,
+                    change_note TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_rule_versions_rule ON workspace_rule_versions(rule_id, version DESC);
                 """
             )
             existing_cols = {
@@ -416,3 +441,160 @@ class VeraStore:
                 }
             )
         return items
+
+    # ------------------------------------------------------------------
+    # Workspace-scoped versioned business rules (Function 6)
+    # ------------------------------------------------------------------
+    def save_workspace_rule(
+        self,
+        *,
+        workspace_id: str,
+        file_type: str,
+        name: str,
+        rule_type: str,
+        config: dict[str, Any],
+        rule_id: str | None = None,
+        change_note: str = "",
+        active: bool = True,
+    ) -> dict[str, Any]:
+        now = _utc_now()
+        cfg_json = json.dumps(config, ensure_ascii=False, sort_keys=True)
+        with self._lock:
+            existing = None
+            if rule_id:
+                existing = self._conn.execute(
+                    "SELECT * FROM workspace_rules WHERE rule_id = ? AND workspace_id = ?",
+                    (rule_id, workspace_id),
+                ).fetchone()
+
+            if existing is None:
+                rid = rule_id or f"rule-{uuid4().hex[:10]}"
+                version = 1
+                self._conn.execute(
+                    """
+                    INSERT INTO workspace_rules (
+                        rule_id, workspace_id, file_type, name, rule_type,
+                        config_json, active, current_version, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (rid, workspace_id, file_type, name, rule_type, cfg_json, 1 if active else 0, version, now, now),
+                )
+            else:
+                rid = existing["rule_id"]
+                version = int(existing["current_version"]) + 1
+                self._conn.execute(
+                    """
+                    UPDATE workspace_rules
+                    SET file_type = ?, name = ?, rule_type = ?, config_json = ?,
+                        active = ?, current_version = ?, updated_at = ?
+                    WHERE rule_id = ? AND workspace_id = ?
+                    """,
+                    (file_type, name, rule_type, cfg_json, 1 if active else 0, version, now, rid, workspace_id),
+                )
+
+            self._conn.execute(
+                """
+                INSERT INTO workspace_rule_versions (
+                    version_id, rule_id, version, config_json, change_note, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (f"rv-{uuid4().hex[:10]}", rid, version, cfg_json, change_note or f"Version {version}", now),
+            )
+            self._conn.commit()
+            row = self._conn.execute(
+                "SELECT * FROM workspace_rules WHERE rule_id = ?", (rid,)
+            ).fetchone()
+
+        return self._format_rule_row(row)
+
+    def _format_rule_row(self, row: sqlite3.Row) -> dict[str, Any]:
+        return {
+            "rule_id": row["rule_id"],
+            "workspace_id": row["workspace_id"],
+            "file_type": row["file_type"],
+            "name": row["name"],
+            "rule_type": row["rule_type"],
+            "config": json.loads(row["config_json"]),
+            "active": bool(row["active"]),
+            "current_version": int(row["current_version"]),
+            "created_at": row["created_at"],
+            "updated_at": row["updated_at"],
+        }
+
+    def list_workspace_rules(
+        self,
+        *,
+        workspace_id: str,
+        file_type: str | None = None,
+        include_inactive: bool = False,
+    ) -> list[dict[str, Any]]:
+        query = "SELECT * FROM workspace_rules WHERE workspace_id = ?"
+        params: list[Any] = [workspace_id]
+        if file_type:
+            query += " AND (file_type = ? OR file_type = 'general')"
+            params.append(file_type)
+        if not include_inactive:
+            query += " AND active = 1"
+        query += " ORDER BY updated_at DESC"
+        with self._lock:
+            rows = self._conn.execute(query, params).fetchall()
+        return [self._format_rule_row(r) for r in rows]
+
+    def set_workspace_rule_active(
+        self,
+        *,
+        workspace_id: str,
+        rule_id: str,
+        active: bool,
+    ) -> dict[str, Any] | None:
+        now = _utc_now()
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM workspace_rules WHERE rule_id = ? AND workspace_id = ?",
+                (rule_id, workspace_id),
+            ).fetchone()
+            if row is None:
+                return None
+            self._conn.execute(
+                "UPDATE workspace_rules SET active = ?, updated_at = ? WHERE rule_id = ? AND workspace_id = ?",
+                (1 if active else 0, now, rule_id, workspace_id),
+            )
+            self._conn.commit()
+            updated = self._conn.execute(
+                "SELECT * FROM workspace_rules WHERE rule_id = ?", (rule_id,)
+            ).fetchone()
+        return self._format_rule_row(updated)
+
+    def get_workspace_rule_history(
+        self,
+        *,
+        workspace_id: str,
+        rule_id: str,
+    ) -> list[dict[str, Any]]:
+        with self._lock:
+            owner_check = self._conn.execute(
+                "SELECT 1 FROM workspace_rules WHERE rule_id = ? AND workspace_id = ?",
+                (rule_id, workspace_id),
+            ).fetchone()
+            if owner_check is None:
+                return []
+            rows = self._conn.execute(
+                """
+                SELECT version_id, rule_id, version, config_json, change_note, created_at
+                FROM workspace_rule_versions
+                WHERE rule_id = ?
+                ORDER BY version DESC
+                """,
+                (rule_id,),
+            ).fetchall()
+        return [
+            {
+                "version_id": r["version_id"],
+                "rule_id": r["rule_id"],
+                "version": int(r["version"]),
+                "config": json.loads(r["config_json"]),
+                "change_note": r["change_note"],
+                "created_at": r["created_at"],
+            }
+            for r in rows
+        ]

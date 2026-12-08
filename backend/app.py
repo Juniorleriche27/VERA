@@ -17,6 +17,8 @@ from agent.local_planner import LocalIntentPlanner
 from agent.meta_planner import MetaModelConfigurationError, MetaModelError, MetaModelPlanner
 from agent.pipeline import PipelineError
 from agent.preprocessing_agent import PreprocessingAgent
+from agent.preprocessing_advanced import benchmark_imputation_methods, reconcile_sources
+from agent.preprocessing_revenue import compute_granularity_summary, evaluate_coherence_rule
 from backend.analysis import _brief_payload, run_analysis
 from backend.config import AppSettings, get_settings
 from backend.identity import KoryxaIdentityVerifier
@@ -73,10 +75,67 @@ class UpdateColumnRolesRequest(BaseModel):
 class PreprocessingActionItem(BaseModel):
     column: str | None = None
     method: str = Field(min_length=1)
+    rule: dict[str, Any] | None = None
 
 
 class ApplyPreprocessingRequest(BaseModel):
     actions: list[PreprocessingActionItem] = Field(default_factory=list)
+    granularity_config: dict[str, Any] | None = None
+    coherence_rule: dict[str, Any] | None = None
+    rule_versions_used: list[dict[str, Any]] = Field(default_factory=list)
+    expected_preview_token: str | None = None
+
+
+class GranularityCheckRequest(BaseModel):
+    granularity: str = "invoice_line"
+    amount_column: str = Field(min_length=1)
+    amount_scope: Literal["invoice_total", "line_item"] = "line_item"
+    document_key: str | None = None
+    unit: str = ""
+    tolerance: float = 1e-6
+
+
+class CoherenceCheckRequest(BaseModel):
+    qty_col: str = Field(min_length=1)
+    unit_price_col: str = Field(min_length=1)
+    discount_col: str | None = None
+    discount_unit: Literal["amount", "percent"] = "amount"
+    net_col: str = Field(min_length=1)
+    tolerance: float = 0.01
+    unit: str = ""
+
+
+class ImputationBenchmarkRequest(BaseModel):
+    target_col: str = Field(min_length=1)
+    group_col: str | None = None
+    seed: int = 42
+    mask_fraction: float = 0.2
+    forecast_mode: bool = False
+    unit: str | None = None
+
+
+class ReconcileSourcesRequest(BaseModel):
+    left_dataset_id: str = Field(min_length=1)
+    right_dataset_id: str = Field(min_length=1)
+    left_mapping: dict[str, str | None] = Field(default_factory=dict)
+    right_mapping: dict[str, str | None] = Field(default_factory=dict)
+    date_tolerance_days: int = 3
+    amount_tolerance: float = 0.0
+    unit: str = ""
+
+
+class WorkspaceRuleSaveRequest(BaseModel):
+    rule_id: str | None = None
+    file_type: str = "general"
+    name: str = Field(min_length=1)
+    rule_type: Literal["granularity", "coherence", "column_roles", "composite_key", "reconciliation"]
+    config: dict[str, Any] = Field(default_factory=dict)
+    change_note: str = ""
+    active: bool = True
+
+
+class WorkspaceRuleStatusRequest(BaseModel):
+    active: bool
 
 
 class StudioRunRequest(BaseModel):
@@ -703,13 +762,182 @@ def create_app(
         }
 
     @app.get("/v1/datasets/{dataset_id}/preprocessing/plan")
-    def dataset_preprocessing_plan(dataset_id: str, request: Request) -> dict[str, Any]:
+    def dataset_preprocessing_plan(
+        dataset_id: str,
+        request: Request,
+        workspace_id: str | None = Query(default=None),
+        file_type: str | None = Query(default=None),
+    ) -> dict[str, Any]:
+        ident = identity_verifier.resolve(request, require_auth=False)
+        record = _get_dataset_record(dataset_id, owner_id=ident.user_id)
+        ws_id = (workspace_id or ident.user_id or "default").strip()
+        saved_rules = store.list_workspace_rules(workspace_id=ws_id, file_type=file_type, include_inactive=False)
+        agent = PreprocessingAgent()
+        plan = agent.diagnose(record["frame"], record["profile"], workspace_rules=saved_rules)
+        plan["has_backup"] = store.has_raw_backup(dataset_id)
+        plan["workspace_id"] = ws_id
+        return plan
+
+    @app.post("/v1/datasets/{dataset_id}/preprocessing/granularity")
+    def check_dataset_granularity(
+        dataset_id: str,
+        payload: GranularityCheckRequest,
+        request: Request,
+    ) -> dict[str, Any]:
+        ident = identity_verifier.resolve(request, require_auth=False)
+        record = _get_dataset_record(dataset_id, owner_id=ident.user_id)
+        try:
+            return compute_granularity_summary(
+                record["frame"],
+                granularity=payload.granularity,
+                amount_column=payload.amount_column,
+                amount_scope=payload.amount_scope,
+                document_key=payload.document_key,
+                unit=payload.unit,
+                tolerance=payload.tolerance,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+    @app.post("/v1/datasets/{dataset_id}/preprocessing/coherence")
+    def check_dataset_coherence(
+        dataset_id: str,
+        payload: CoherenceCheckRequest,
+        request: Request,
+    ) -> dict[str, Any]:
+        ident = identity_verifier.resolve(request, require_auth=False)
+        record = _get_dataset_record(dataset_id, owner_id=ident.user_id)
+        try:
+            return evaluate_coherence_rule(record["frame"], payload.model_dump())
+        except ValueError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+    @app.post("/v1/datasets/{dataset_id}/preprocessing/simulate")
+    def simulate_dataset_preprocessing(
+        dataset_id: str,
+        payload: ApplyPreprocessingRequest,
+        request: Request,
+    ) -> dict[str, Any]:
         ident = identity_verifier.resolve(request, require_auth=False)
         record = _get_dataset_record(dataset_id, owner_id=ident.user_id)
         agent = PreprocessingAgent()
-        plan = agent.diagnose(record["frame"], record["profile"])
-        plan["has_backup"] = store.has_raw_backup(dataset_id)
-        return plan
+        try:
+            return agent.simulate(
+                record["frame"],
+                record["profile"],
+                [a.model_dump() for a in payload.actions],
+                granularity_config=payload.granularity_config,
+                coherence_rule=payload.coherence_rule,
+                rule_versions_used=payload.rule_versions_used,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+    @app.post("/v1/datasets/{dataset_id}/preprocessing/benchmark")
+    def benchmark_dataset_imputation(
+        dataset_id: str,
+        payload: ImputationBenchmarkRequest,
+        request: Request,
+    ) -> dict[str, Any]:
+        ident = identity_verifier.resolve(request, require_auth=False)
+        record = _get_dataset_record(dataset_id, owner_id=ident.user_id)
+        try:
+            return benchmark_imputation_methods(
+                record["frame"],
+                record["profile"],
+                target_col=payload.target_col,
+                group_col=payload.group_col,
+                seed=payload.seed,
+                mask_fraction=payload.mask_fraction,
+                forecast_mode=payload.forecast_mode,
+                unit=payload.unit,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+    @app.post("/v1/reconcile")
+    def reconcile_two_datasets(
+        payload: ReconcileSourcesRequest,
+        request: Request,
+    ) -> dict[str, Any]:
+        ident = identity_verifier.resolve(request, require_auth=False)
+        left_rec = _get_dataset_record(payload.left_dataset_id, owner_id=ident.user_id)
+        right_rec = _get_dataset_record(payload.right_dataset_id, owner_id=ident.user_id)
+        try:
+            return reconcile_sources(
+                left_rec["frame"],
+                right_rec["frame"],
+                left_mapping=payload.left_mapping,
+                right_mapping=payload.right_mapping,
+                date_tolerance_days=payload.date_tolerance_days,
+                amount_tolerance=payload.amount_tolerance,
+                left_label=left_rec["filename"],
+                right_label=right_rec["filename"],
+                unit=payload.unit,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+    @app.get("/v1/workspaces/{workspace_id}/rules")
+    def list_rules_for_workspace(
+        workspace_id: str,
+        request: Request,
+        file_type: str | None = Query(default=None),
+        include_inactive: bool = Query(default=True),
+    ) -> dict[str, Any]:
+        identity_verifier.resolve(request, require_auth=False)
+        items = store.list_workspace_rules(
+            workspace_id=workspace_id,
+            file_type=file_type,
+            include_inactive=include_inactive,
+        )
+        return {"workspace_id": workspace_id, "rules": items}
+
+    @app.post("/v1/workspaces/{workspace_id}/rules", status_code=status.HTTP_201_CREATED)
+    def save_rule_for_workspace(
+        workspace_id: str,
+        payload: WorkspaceRuleSaveRequest,
+        request: Request,
+    ) -> dict[str, Any]:
+        identity_verifier.resolve(request, require_auth=True)
+        rule = store.save_workspace_rule(
+            workspace_id=workspace_id,
+            file_type=payload.file_type,
+            name=payload.name,
+            rule_type=payload.rule_type,
+            config=payload.config,
+            rule_id=payload.rule_id,
+            change_note=payload.change_note,
+            active=payload.active,
+        )
+        return {"rule": rule}
+
+    @app.patch("/v1/workspaces/{workspace_id}/rules/{rule_id}")
+    def update_rule_status_for_workspace(
+        workspace_id: str,
+        rule_id: str,
+        payload: WorkspaceRuleStatusRequest,
+        request: Request,
+    ) -> dict[str, Any]:
+        identity_verifier.resolve(request, require_auth=True)
+        updated = store.set_workspace_rule_active(
+            workspace_id=workspace_id,
+            rule_id=rule_id,
+            active=payload.active,
+        )
+        if updated is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Règle introuvable.")
+        return {"rule": updated}
+
+    @app.get("/v1/workspaces/{workspace_id}/rules/{rule_id}/history")
+    def get_rule_history_for_workspace(
+        workspace_id: str,
+        rule_id: str,
+        request: Request,
+    ) -> dict[str, Any]:
+        identity_verifier.resolve(request, require_auth=False)
+        versions = store.get_workspace_rule_history(workspace_id=workspace_id, rule_id=rule_id)
+        return {"workspace_id": workspace_id, "rule_id": rule_id, "versions": versions}
 
     @app.post("/v1/datasets/{dataset_id}/preprocessing/apply")
     def apply_dataset_preprocessing(
@@ -730,6 +958,10 @@ def create_app(
             existing["frame"],
             existing["profile"],
             [a.model_dump() for a in payload.actions],
+            granularity_config=payload.granularity_config,
+            coherence_rule=payload.coherence_rule,
+            rule_versions_used=payload.rule_versions_used,
+            expected_preview_token=payload.expected_preview_token,
         )
         new_profile = _safe_dataset_profile(cleaned_frame)
         # Preserve any manual 'ignore' role overrides set by the analyst
