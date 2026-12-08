@@ -23,6 +23,11 @@ _ID_COL_RE = re.compile(
     r"(?:^id$|^id[_\s]|_id$|^code[_\s]|_code$|^ref[_\s]|_ref$|^num[_\s]|^numero[_\s]|^numéro[_\s])",
     re.IGNORECASE,
 )
+_ENTITY_COL_RE = re.compile(
+    r"(?:client|customer|produit|product|commande|order|facture|invoice|user|utilisateur|"
+    r"employe|employee|magasin|store|boutique|vendeur|seller|compte|account|patient|dossier)",
+    re.IGNORECASE,
+)
 _UNIT_PRICE_RE = re.compile(r"(?:prix|price|tarif|cout|coût|cost)", re.IGNORECASE)
 
 
@@ -39,21 +44,92 @@ def _fmt_fr(value: Any, decimals: int = 2) -> str:
     return f"{f:.{decimals}f}".replace(".", ",")
 
 
+def _non_blank_key_series(series: pd.Series) -> tuple[pd.Series, pd.Series]:
+    """Return (valid_mask, normalized_valid_keys) excluding NaN, empty, and whitespace-only keys."""
+    notna = series.notna()
+    stripped = series.where(notna, "").astype(str).str.strip()
+    valid_mask = notna & (stripped != "")
+    return valid_mask, stripped.loc[valid_mask]
+
+
+def _key_duplicate_masks(series: pd.Series) -> dict[str, Any]:
+    """Single source of truth for key-duplicate detection used by diagnose(), apply(), and metrics."""
+    valid_mask, valid_keys = _non_blank_key_series(series)
+    n_valid = int(valid_mask.sum())
+    n_unique = int(valid_keys.nunique()) if n_valid > 0 else 0
+
+    all_dup_mask = pd.Series(False, index=series.index, dtype=bool)
+    drop_first_mask = pd.Series(False, index=series.index, dtype=bool)
+    drop_last_mask = pd.Series(False, index=series.index, dtype=bool)
+
+    if n_valid > 0:
+        all_dup_mask.loc[valid_mask] = valid_keys.duplicated(keep=False)
+        drop_first_mask.loc[valid_mask] = valid_keys.duplicated(keep="first")
+        drop_last_mask.loc[valid_mask] = valid_keys.duplicated(keep="last")
+
+    return {
+        "valid_mask": valid_mask,
+        "valid_count": n_valid,
+        "missing_count": int((~valid_mask).sum()),
+        "unique_count": n_unique,
+        "uniqueness_ratio": (n_unique / n_valid) if n_valid > 0 else 0.0,
+        "all_dup_mask": all_dup_mask,
+        "drop_first_mask": drop_first_mask,
+        "drop_last_mask": drop_last_mask,
+        "flagged_rows": int(all_dup_mask.sum()),
+        "removable_rows": int(drop_first_mask.sum()),
+    }
+
+
 def _is_continuous_time_series(frame: pd.DataFrame, profile: Mapping[str, Any]) -> bool:
-    """Detect if the dataset behaves like an ordered single-entity time series (e.g. GDP/PIB, macro, sensor)."""
-    cols = profile.get("columns") or []
+    """Detect if the dataset tracks a single entity continuously over time (e.g. GDP/PIB, macro, sensor).
+
+    Unique timestamps alone are not sufficient: independent transactions across different
+    entities/customers/products or ambiguous structures must NOT be classified as continuous.
+    """
+    cols = list(profile.get("columns") or [])
     time_cols = [c["name"] for c in cols if c.get("role") == "time" and c["name"] in frame.columns]
     if not time_cols or len(frame) < 5:
         return False
-    t_series = pd.to_datetime(frame[time_cols[0]], errors="coerce").dropna()
+    time_col = time_cols[0]
+    t_series = pd.to_datetime(frame[time_col], errors="coerce").dropna()
     if len(t_series) < 5:
         return False
-    # Unique or near-unique timestamps (>= 95% unique) indicate a continuous series rather than multi-row transactions
-    return (t_series.nunique() / len(t_series)) >= 0.95
+    if (t_series.nunique() / len(t_series)) < 0.95:
+        return False
+
+    # Check profile and frame columns to verify we follow a single entity (no varying entity/ID/dimension)
+    col_roles = {str(c.get("name")): str(c.get("role") or "") for c in cols}
+    col_uniques = {
+        str(c.get("name")): c.get("unique_count")
+        for c in cols
+        if isinstance(c.get("unique_count"), int)
+    }
+
+    for col in frame.columns:
+        cname = str(col)
+        if cname == time_col:
+            continue
+        role = col_roles.get(cname, "")
+        non_null = frame[col].dropna()
+        n_unique = col_uniques.get(cname)
+        if n_unique is None:
+            n_unique = int(non_null.nunique()) if not non_null.empty else 0
+
+        # Any identifier or entity column with >1 distinct values indicates multi-entity/transactional data
+        if (_ID_COL_RE.search(cname) or _ENTITY_COL_RE.search(cname)) and n_unique > 1:
+            return False
+
+        # Any non-measure column (dimension / ignore / text) with >1 distinct values makes single-entity series ambiguous
+        if role != "measure":
+            if n_unique > 1:
+                return False
+
+    return True
 
 
 def _knn_impute_column(frame: pd.DataFrame, target_col: str, k: int = 5) -> pd.Series:
-    """Fast deterministic KNN imputation using scipy cKDTree on standardized numeric predictors."""
+    """Fast deterministic pure-NumPy batched KNN imputation on standardized numeric predictors."""
     target = pd.to_numeric(frame[target_col], errors="coerce")
     missing_mask = target.isna()
     if not bool(missing_mask.any()):
@@ -131,12 +207,11 @@ def _snapshot_metrics(frame: pd.DataFrame) -> dict[str, Any]:
         for col in frame.columns:
             if not _ID_COL_RE.search(str(col)):
                 continue
-            nn = frame[col].dropna()
-            if len(nn) >= 20:
-                nu = int(nn.nunique())
-                ratio = nu / len(nn)
+            info = _key_duplicate_masks(frame[col])
+            if info["valid_count"] >= 10:
+                ratio = info["uniqueness_ratio"]
                 if 0.90 <= ratio < 1.0:
-                    key_dups = max(key_dups, int(len(nn) - nu))
+                    key_dups = max(key_dups, info["removable_rows"])
     dup_rows = max(exact_dups, key_dups)
     score = 100
     score -= min(40, int((100.0 - completeness) * 1.5))
@@ -252,79 +327,138 @@ class PreprocessingAgent:
                 cname = str(col)
                 if not _ID_COL_RE.search(cname):
                     continue
-                non_null = frame[col].dropna()
-                n_valid = len(non_null)
-                if n_valid < 20:
+                key_info = _key_duplicate_masks(frame[col])
+                n_valid = key_info["valid_count"]
+                if n_valid < 10:
                     continue
-                n_unique = int(non_null.nunique())
-                ratio = n_unique / n_valid
+                n_unique = key_info["unique_count"]
+                ratio = key_info["uniqueness_ratio"]
                 if 0.90 <= ratio < 1.0:
-                    dup_keys = int(n_valid - n_unique)
-                    rate_pct = round((dup_keys / max(1, row_count)) * 100.0, 2)
+                    removable_rows = key_info["removable_rows"]
+                    flagged_rows = key_info["flagged_rows"]
+                    missing_keys = key_info["missing_count"]
+                    rate_pct = round((removable_rows / max(1, row_count)) * 100.0, 2)
+                    missing_note = (
+                        f" Les {missing_keys} ligne(s) sans identifiant sont exclues de la détection et seront conservées intactes."
+                        if missing_keys > 0
+                        else ""
+                    )
                     add_proposal(
                         {
                             "category": "duplicates",
                             "category_label": "Doublons d'identifiant",
                             "column": cname,
                             "severity": "high",
-                            "affected_rows": dup_keys,
+                            "affected_rows": removable_rows,
                             "affected_percent": rate_pct,
-                            "title": f"{dup_keys} doublon(s) sur la clé « {cname} »",
+                            "title": f"{removable_rows} doublon(s) sur la clé « {cname} » ({flagged_rows} ligne(s) concernée(s))",
                             "diagnosis_fr": (
-                                f"La colonne « {cname} » agit comme un identifiant unique ({_fmt_fr(ratio * 100)} % "
-                                f"de valeurs distinctes), mais {dup_keys} identifiant(s) apparaissent plusieurs fois "
-                                "avec des lignes potentiellement différentes."
+                                f"La colonne « {cname} » ressemble à un identifiant ({_fmt_fr(ratio * 100)} % "
+                                f"de valeurs distinctes sur {n_valid} identifiants renseignés) : {flagged_rows} ligne(s) "
+                                f"partagent un identifiant répété ({removable_rows} ligne(s) excédentaire(s) en cas de suppression).{missing_note}"
                             ),
-                            "recommended_method": "deduplicate_key_keep_first",
+                            "recommended_method": "flag_duplicate_key",
                             "rationale_fr": (
-                                "Conserver la première occurrence par identifiant garantit l'unicité de la clé "
-                                "tout en préservant un journal d'audit. Vous pouvez aussi préférer la dernière "
-                                "occurrence si le fichier est un historique de mises à jour."
+                                "L'unicité de cette colonne est supposée d'après son nom et son taux de valeurs distinctes : "
+                                "un même identifiant (ex. numéro de commande) peut légitimement correspondre à plusieurs articles. "
+                                f"« Conserver et signaler » marque les {flagged_rows} ligne(s) concernée(s) sans suppression, "
+                                f"tandis que garder la 1re ou la dernière occurrence supprime {removable_rows} ligne(s)."
                             ),
                             "options": [
                                 {
-                                    "key": "deduplicate_key_keep_first",
-                                    "label": f"Dédupliquer sur « {cname} » (garder la 1re occurrence)",
-                                    "pros_fr": "Restaure l'unicité de la clé primaire.",
+                                    "key": "flag_duplicate_key",
+                                    "label": f"Conserver et signaler dans une colonne drapeau ({flagged_rows} ligne(s) marquée(s))",
+                                    "pros_fr": "Aucune suppression — idéal tant que l'unicité de la clé n'est pas confirmée.",
                                     "recommended": True,
                                 },
                                 {
-                                    "key": "deduplicate_key_keep_last",
-                                    "label": f"Dédupliquer sur « {cname} » (garder la dernière occurrence)",
-                                    "pros_fr": "Préférable si les lignes les plus récentes remplacent les anciennes.",
+                                    "key": "deduplicate_key_keep_first",
+                                    "label": f"Dédupliquer sur « {cname} » : garder la 1re occurrence ({removable_rows} ligne(s) supprimée(s))",
+                                    "pros_fr": "Restaure l'unicité tout en conservant les lignes sans identifiant.",
                                     "recommended": False,
                                 },
                                 {
-                                    "key": "flag_duplicate_key",
-                                    "label": "Conserver et marquer dans une colonne drapeau",
-                                    "pros_fr": "Aucune suppression — idéal pour un audit manuel préalable.",
+                                    "key": "deduplicate_key_keep_last",
+                                    "label": f"Dédupliquer sur « {cname} » : garder la dernière occurrence ({removable_rows} ligne(s) supprimée(s))",
+                                    "pros_fr": "Préférable si les lignes les plus récentes remplacent les anciennes.",
                                     "recommended": False,
                                 },
                             ],
                             "stats": {
                                 "unique_count": n_unique,
-                                "duplicate_key_count": dup_keys,
+                                "duplicate_key_count": removable_rows,
+                                "removable_rows": removable_rows,
+                                "flagged_rows": flagged_rows,
+                                "excluded_missing_keys": missing_keys,
                                 "uniqueness_percent": round(ratio * 100.0, 2),
                             },
                         }
                     )
 
-        # 3. Missing values (numeric & categorical)
+        # 3. Missing values (numeric & categorical, including completely empty measures)
+        empty_measure_cols: list[str] = []
         for col_meta in columns:
             cname = str(col_meta.get("name") or "")
             if cname not in frame.columns or col_meta.get("role") == "ignore":
                 continue
             series = frame[cname]
-            missing_cnt = int(series.isna().sum())
-            if missing_cnt <= 0:
-                continue
-            rate_pct = round((missing_cnt / max(1, row_count)) * 100.0, 2)
             role = str(col_meta.get("role") or "dimension")
 
-            if role == "measure" and pd.api.types.is_numeric_dtype(series):
-                non_null = pd.to_numeric(series, errors="coerce").dropna()
-                if non_null.empty:
+            if role == "measure":
+                blank_mask = series.isna() | (series.astype(str).str.strip() == "")
+                numeric_series = pd.to_numeric(series, errors="coerce")
+                non_null = numeric_series.dropna()
+                missing_cnt = int(blank_mask.sum()) if non_null.empty else int(numeric_series.isna().sum())
+                if missing_cnt <= 0:
                     continue
+                rate_pct = round((missing_cnt / max(1, row_count)) * 100.0, 2)
+
+                # Completely empty numeric/measure column (even if imported with text/object dtype)
+                if non_null.empty and row_count > 0:
+                    empty_measure_cols.append(cname)
+                    add_proposal(
+                        {
+                            "category": "empty_measure",
+                            "category_label": "Colonne numérique vide",
+                            "column": cname,
+                            "severity": "high",
+                            "affected_rows": row_count,
+                            "affected_percent": 100.0,
+                            "title": f"La colonne « {cname} » est entièrement vide ({row_count} lignes, 100 %)",
+                            "diagnosis_fr": (
+                                f"La colonne « {cname} » est vide pour les {row_count} lignes (100 %). "
+                                "Aucune valeur observée n'est disponible dans le fichier."
+                            ),
+                            "recommended_method": "keep_as_is",
+                            "rationale_fr": (
+                                "En l'absence totale de valeur observée, aucune imputation chiffrée ne peut être "
+                                "calculée de manière fiable. Conservez cette colonne et complétez les valeurs "
+                                "manquantes directement depuis votre source."
+                            ),
+                            "options": [
+                                {
+                                    "key": "keep_as_is",
+                                    "label": "Conserver la colonne et compléter les valeurs depuis la source",
+                                    "pros_fr": "Évite d'inventer des chiffres en l'absence totale de données observées.",
+                                    "recommended": True,
+                                },
+                            ],
+                            "stats": {
+                                "missing_count": row_count,
+                                "observed_count": 0,
+                                "missing_percent": 100.0,
+                            },
+                        }
+                    )
+                    continue
+            else:
+                missing_cnt = int(series.isna().sum())
+                if missing_cnt <= 0:
+                    continue
+                rate_pct = round((missing_cnt / max(1, row_count)) * 100.0, 2)
+
+            if role == "measure" and not pd.to_numeric(series, errors="coerce").dropna().empty:
+                non_null = pd.to_numeric(series, errors="coerce").dropna()
                 med_val = float(non_null.median())
                 mean_val = float(non_null.mean())
                 skew_raw = float(non_null.skew()) if len(non_null) >= 3 else 0.0
@@ -396,7 +530,7 @@ class PreprocessingAgent:
                     },
                     {
                         "key": "drop_rows",
-                        "label": f"Supprimer les {missing_cnt.toLocaleString('fr-FR') if False else missing_cnt} ligne(s) incomplète(s)",
+                        "label": f"Supprimer les {missing_cnt} ligne(s) incomplète(s)",
                         "pros_fr": "Aucune valeur estimée (recommandé seulement si le taux de manque est faible).",
                         "recommended": False,
                     },
@@ -619,12 +753,17 @@ class PreprocessingAgent:
         medium_count = sum(1 for p in proposals if p["severity"] == "medium")
         info_count = sum(1 for p in proposals if p["severity"] == "info")
 
+        empty_alert = ""
+        if empty_measure_cols:
+            cols_txt = ", ".join(f"« {c} »" for c in empty_measure_cols)
+            empty_alert = f" Alerte : colonne(s) numérique(s) entièrement vide(s) ({cols_txt}) à compléter depuis la source."
+
         summary_fr = (
             "Votre jeu de données est déjà très propre : aucune anomalie majeure de pré-traitement détectée."
             if not proposals
             else (
                 f"L'Agent Préparation a détecté {len(proposals)} point(s) d'amélioration "
-                f"({high_count} prioritaire(s), {medium_count} modéré(s), {info_count} contrôle(s) métier). "
+                f"({high_count} prioritaire(s), {medium_count} modéré(s), {info_count} contrôle(s) métier).{empty_alert} "
                 "Examinez chaque proposition ci-dessous et approuvez ou ajustez la méthode souhaitée."
             )
         )
@@ -684,13 +823,25 @@ class PreprocessingAgent:
 
             elif method in {"deduplicate_key_keep_first", "deduplicate_key_keep_last"} and col_name in df.columns:
                 keep_mode = "first" if method.endswith("first") else "last"
-                df = df.drop_duplicates(subset=[col_name], keep=keep_mode).reset_index(drop=True)
+                key_info = _key_duplicate_masks(df[col_name])
+                drop_mask = key_info["drop_first_mask"] if keep_mode == "first" else key_info["drop_last_mask"]
+                df = df.loc[~drop_mask].reset_index(drop=True)
                 removed = rows_before - int(len(df))
-                summary_fr = f"{removed} doublon(s) supprimé(s) sur « {col_name} » (conservation : {keep_mode})."
+                missing_preserved = key_info["missing_count"]
+                extra_missing = (
+                    f" ({missing_preserved} ligne(s) sans identifiant conservée(s))"
+                    if missing_preserved > 0
+                    else ""
+                )
+                summary_fr = (
+                    f"{removed} doublon(s) supprimé(s) sur « {col_name} » "
+                    f"(conservation : {keep_mode}){extra_missing}."
+                )
 
             elif method == "flag_duplicate_key" and col_name in df.columns:
                 flag_col = f"{col_name}_doublon"
-                df[flag_col] = df.duplicated(subset=[col_name], keep=False)
+                key_info = _key_duplicate_masks(df[col_name])
+                df[flag_col] = key_info["all_dup_mask"]
                 flagged = int(df[flag_col].sum())
                 cells_changed = flagged
                 summary_fr = f"Colonne drapeau « {flag_col} » ajoutée ({flagged} ligne(s) marquée(s))."
@@ -715,18 +866,46 @@ class PreprocessingAgent:
 
             elif method == "linear_interpolation" and col_name in df.columns:
                 series = pd.to_numeric(df[col_name], errors="coerce")
-                missing_n = int(series.isna().sum())
-                if missing_n > 0 and series.notna().any():
+                missing_before = int(series.isna().sum())
+                if missing_before > 0 and int(series.notna().sum()) >= 2:
+                    result = series.copy()
                     if time_col and time_col in df.columns:
-                        order = pd.to_datetime(df[time_col], errors="coerce").argsort(kind="mergesort")
-                        ordered_series = series.iloc[order].interpolate(method="linear").bfill().ffill()
-                        restored = pd.Series(index=df.index, dtype=float)
-                        restored.iloc[order] = ordered_series.to_numpy()
-                        df[col_name] = restored
+                        ts = pd.to_datetime(df[time_col], errors="coerce")
+                        valid_obs = series.notna() & ts.notna()
+                        if int(valid_obs.sum()) >= 2:
+                            obs_t = ts.loc[valid_obs].astype("int64").to_numpy(dtype=np.float64)
+                            obs_y = series.loc[valid_obs].to_numpy(dtype=np.float64)
+                            order = np.argsort(obs_t, kind="mergesort")
+                            obs_t_sorted = obs_t[order]
+                            obs_y_sorted = obs_y[order]
+                            uniq_t, inv = np.unique(obs_t_sorted, return_inverse=True)
+                            if len(uniq_t) < len(obs_t_sorted):
+                                uniq_y = np.bincount(inv, weights=obs_y_sorted) / np.bincount(inv)
+                            else:
+                                uniq_y = obs_y_sorted
+                            to_fill = series.isna() & ts.notna()
+                            if bool(to_fill.any()) and len(uniq_t) >= 2:
+                                miss_t = ts.loc[to_fill].astype("int64").to_numpy(dtype=np.float64)
+                                interp_vals = np.interp(
+                                    miss_t, uniq_t, uniq_y, left=np.nan, right=np.nan
+                                )
+                                result.loc[to_fill] = interp_vals
                     else:
-                        df[col_name] = series.interpolate(method="linear").bfill().ffill()
-                    cells_changed = missing_n
-                    summary_fr = f"{missing_n} valeur(s) manquante(s) de « {col_name} » reconstruite(s) par interpolation linéaire."
+                        result = series.interpolate(method="linear", limit_area="inside")
+
+                    df[col_name] = result
+                    remaining_missing = int(result.isna().sum())
+                    filled_n = missing_before - remaining_missing
+                    cells_changed = filled_n
+                    extra_rem = (
+                        f" ({remaining_missing} valeur(s) hors bornes restée(s) manquante(s))"
+                        if remaining_missing > 0
+                        else ""
+                    )
+                    summary_fr = (
+                        f"{filled_n} valeur(s) manquante(s) de « {col_name} » reconstruite(s) "
+                        f"par interpolation temporelle{extra_rem}."
+                    )
 
             elif method == "knn_imputation" and col_name in df.columns:
                 missing_n = int(pd.to_numeric(df[col_name], errors="coerce").isna().sum())
