@@ -44,7 +44,7 @@ const VALID_TABS: readonly WorkspaceTab[] = [
 
 const TAB_LABELS: Record<WorkspaceTab, string> = {
   overview: "Vue d'ensemble",
-  preparation: "Préparation",
+  preparation: "SANA — Préparation",
   assistant: "Assistant",
   studio: "Studio d'analyses",
   notebook: "Notebook",

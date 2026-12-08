@@ -264,7 +264,7 @@ def _best_numeric_correlation(
 class PreprocessingAgent:
     """Specialized diagnostic agent proposing human-approved preprocessing strategies."""
 
-    agent_name = "VERA Preprocessing Agent"
+    agent_name = "SANA — Agent de préparation et de contrôle des données"
     version = "1.0.0"
 
     def diagnose(
@@ -774,7 +774,7 @@ class PreprocessingAgent:
             "Votre jeu de données est déjà très propre : aucune anomalie majeure de pré-traitement détectée."
             if not proposals
             else (
-                f"L'Agent Préparation a détecté {len(proposals)} point(s) d'amélioration "
+                f"SANA a détecté {len(proposals)} point(s) d'amélioration "
                 f"({high_count} prioritaire(s), {medium_count} modéré(s), {info_count} contrôle(s) métier).{empty_alert} "
                 "Examinez chaque proposition ci-dessous et approuvez ou ajustez la méthode souhaitée."
             )

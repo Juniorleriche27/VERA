@@ -50,7 +50,7 @@ function buildPythonForApprovedPlan(
 ): string {
   const approved = proposals.filter((p) => decisions[p.id] === "approved");
   const lines: string[] = [
-    `# Plan de pré-traitement approuvé — généré par VERA Agent Préparation`,
+    `# Plan de pré-traitement approuvé — généré par SANA (VERA)`,
     `# (${approved.length} action(s) approuvée(s) sur ${proposals.length} proposition(s))`,
     `df_prep = df.copy()`,
     ``,
@@ -332,7 +332,7 @@ export function PreparationTab({
               </div>
               <div>
                 <h1 className="text-sm font-bold text-slate-950 sm:text-base">
-                  Agent Préparation — Diagnostic &amp; Propositions
+                  SANA — Agent de préparation et de contrôle des données
                 </h1>
                 <p className="text-xs text-slate-600">
                   Analyse structurelle dédiée de{" "}
@@ -392,7 +392,7 @@ export function PreparationTab({
                   aria-hidden="true"
                 />
                 <span>
-                  L&apos;Agent Préparation inspecte vos colonnes, distributions et corrélations...
+                  SANA inspecte vos colonnes, la granularité, les formules et la qualité du fichier...
                 </span>
               </div>
             )}

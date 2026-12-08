@@ -58,8 +58,8 @@ export function Sidebar({
     },
     {
       id: "preparation",
-      label: "Préparation",
-      hint: "Agent nettoyage",
+      label: "SANA",
+      hint: "Préparation & contrôle",
       icon: Wand2,
     },
     {
