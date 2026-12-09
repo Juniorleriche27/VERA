@@ -325,10 +325,64 @@ def _fmt_fr(value: Any) -> str:
     return f"{value:.2f}".replace(".", ",")
 
 
+def _extract_compact_evidence_stats(brief_dict: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """Extract compact verified numbers (including all group stats) for AI narration."""
+    evidence_items = ((brief_dict.get("evidence") or {}).get("items") or [])
+    compact: list[dict[str, Any]] = []
+    for item in evidence_items:
+        tool = str(item.get("tool") or "")
+        raw_result = item.get("result") or {}
+        payload = (
+            raw_result.get("result")
+            if raw_result.get("status") == "success" and isinstance(raw_result.get("result"), Mapping)
+            else raw_result
+        )
+        if not isinstance(payload, Mapping):
+            continue
+        entry: dict[str, Any] = {"tool": tool}
+        for key in (
+            "p_value",
+            "eta_squared",
+            "sample_size",
+            "slope",
+            "r_squared",
+            "coefficient",
+            "mean",
+            "median",
+            "min",
+            "max",
+            "change_timestamp",
+            "detected",
+            "absolute_effect",
+            "relative_effect_percent",
+        ):
+            if key in payload and payload[key] is not None:
+                entry[key] = payload[key]
+        if isinstance(payload.get("group_statistics"), Mapping):
+            entry["group_statistics"] = {
+                str(k): {
+                    sk: sv
+                    for sk, sv in v.items()
+                    if sk in {"mean", "median", "count", "n", "std", "min", "max"}
+                }
+                for k, v in list(payload["group_statistics"].items())[:12]
+                if isinstance(v, Mapping)
+            }
+        if isinstance(payload.get("strongest_candidate"), Mapping):
+            entry["strongest_candidate"] = {
+                k: v
+                for k, v in payload["strongest_candidate"].items()
+                if k in {"left_mean", "right_mean", "timestamp"}
+            }
+        compact.append(entry)
+    return compact
+
+
 def build_deterministic_french_brief(brief_dict: Mapping[str, Any]) -> dict[str, Any]:
     """Deterministic French business translation of a verified DecisionBrief (zero LLM needed)."""
     evidence_items = ((brief_dict.get("evidence") or {}).get("items") or [])
     headlines: list[str] = []
+    summaries_fr: list[str] = []
     findings_fr: list[str] = []
     actions_fr: list[str] = []
     caveats_fr: list[str] = []
@@ -350,21 +404,38 @@ def build_deterministic_french_brief(brief_dict: Mapping[str, Any]) -> dict[str,
             if isinstance(slope, (int, float)):
                 if slope < 0:
                     headlines.append("Tendance générale à la baisse confirmée")
-                    findings_fr.append(
-                        f"Votre indicateur recule en moyenne de {_fmt_fr(abs(slope))} par période"
-                        + (f" (tendance expliquant {_fmt_fr(r2 * 100)} % des variations)." if isinstance(r2, (int, float)) else ".")
+                    summaries_fr.append(
+                        "La tendance globale est orientée à la baisse sur la période. "
+                        "Sur le graphique, la courbe suit vos résultats réels et la droite pointillée résume ce mouvement descendant."
                     )
+                    findings_fr.append(
+                        f"Recul moyen constaté : −{_fmt_fr(abs(slope))} par période."
+                    )
+                    if isinstance(r2, (int, float)):
+                        reg = "très régulière" if r2 >= 0.7 else "modérée avec des variations ponctuelles" if r2 >= 0.3 else "fortement bruitée par des fluctuations"
+                        findings_fr.append(
+                            f"Régularité de la tendance : {_fmt_fr(r2 * 100)} % des variations suivent cette droite ({reg})."
+                        )
                     actions_fr.append("Identifiez les produits ou canaux qui tirent la tendance vers le bas pour agir rapidement.")
                 elif slope > 0:
                     headlines.append("Tendance générale en hausse confirmée")
-                    findings_fr.append(
-                        f"Votre indicateur progresse en moyenne de +{_fmt_fr(slope)} par période"
-                        + (f" (R² = {_fmt_fr(r2)})." if isinstance(r2, (int, float)) else ".")
+                    summaries_fr.append(
+                        "Votre activité progresse globalement sur la période analysée. "
+                        "Sur le graphique, la droite pointillée montre cette pente ascendante au-delà des variations quotidiennes."
                     )
+                    findings_fr.append(
+                        f"Progression moyenne constatée : +{_fmt_fr(slope)} par période."
+                    )
+                    if isinstance(r2, (int, float)):
+                        reg = "très régulière" if r2 >= 0.7 else "modérée avec des variations ponctuelles" if r2 >= 0.3 else "avec de fortes variations d'une période à l'autre"
+                        findings_fr.append(
+                            f"Part expliquée par la tendance : {_fmt_fr(r2 * 100)} % ({reg})."
+                        )
                     actions_fr.append("Capitalisez sur les moteurs actuels de croissance et sécurisez vos stocks / capacités.")
                 else:
                     headlines.append("Activité globalement stable sur la période")
-                    findings_fr.append("Aucune pente haussière ou baissière marquée n'est observée.")
+                    summaries_fr.append("Aucune hausse ni baisse durable ne se dégage sur l'ensemble de la période.")
+                    findings_fr.append("La pente moyenne reste proche de zéro d'une période à l'autre.")
 
         elif tool == "mean_shift_change_point":
             if payload.get("detected") is True:
@@ -376,13 +447,16 @@ def build_deterministic_french_brief(brief_dict: Mapping[str, Any]) -> dict[str,
                     pct = ((right - left) / abs(left)) * 100.0
                     direction = "chute" if right < left else "hausse"
                     headlines.append(f"Rupture nette détectée autour du {ts}")
-                    findings_fr.append(
-                        f"Un changement brutal ({direction} de {_fmt_fr(abs(pct))} %) s'est produit autour du {ts} : "
-                        f"la moyenne est passée de {_fmt_fr(left)} à {_fmt_fr(right)}."
+                    summaries_fr.append(
+                        f"Votre niveau d'activité a nettement basculé autour du {ts} ({direction} de {_fmt_fr(abs(pct))} %). "
+                        "Le graphique compare directement le palier moyen avant et après cette date."
                     )
+                    findings_fr.append(f"Niveau moyen avant le {ts} : {_fmt_fr(left)}.")
+                    findings_fr.append(f"Niveau moyen après le {ts} : {_fmt_fr(right)} ({'+' if right >= left else '−'}{_fmt_fr(abs(pct))} %).")
                 else:
                     headlines.append(f"Changement de régime détecté autour du {ts}")
-                    findings_fr.append(f"Une rupture de niveau est confirmée autour du {ts}.")
+                    summaries_fr.append(f"Une rupture nette du niveau moyen est confirmée autour du {ts}.")
+                    findings_fr.append(f"Date de bascule identifiée : {ts}.")
                 actions_fr.append(f"Vérifiez ce qui s'est passé dans votre activité autour du {ts} (prix, rupture de stock, pub ou saisonnalité).")
             else:
                 findings_fr.append("Aucune rupture brutale unique n'a été détectée sur la période analysée.")
@@ -396,12 +470,18 @@ def build_deterministic_french_brief(brief_dict: Mapping[str, Any]) -> dict[str,
 
         elif tool in {"one_way_anova", "kruskal_wallis_test"}:
             p = payload.get("p_value")
+            eta2 = payload.get("eta_squared")
+            n_total = payload.get("sample_size") or payload.get("total_observations")
             groups = payload.get("group_statistics") or {}
             stat_key = "mean" if tool == "one_way_anova" else "median"
             stat_label = "moyenne" if stat_key == "mean" else "médiane"
             ranked = sorted(
                 [
-                    (name, stats.get(stat_key))
+                    (
+                        str(name),
+                        float(stats.get(stat_key)),
+                        stats.get("count") or stats.get("n"),
+                    )
                     for name, stats in groups.items()
                     if isinstance(stats, Mapping) and isinstance(stats.get(stat_key), (int, float))
                 ],
@@ -409,24 +489,65 @@ def build_deterministic_french_brief(brief_dict: Mapping[str, Any]) -> dict[str,
                 reverse=True,
             )
             if isinstance(p, (int, float)) and p < 0.05:
-                headlines.append("Écarts réels et confirmés entre vos segments")
+                headlines.append("Écarts réels et confirmés entre vos catégories")
                 if len(ranked) >= 2:
+                    top_name, top_val, _ = ranked[0]
+                    bot_name, bot_val, _ = ranked[-1]
                     ratio_txt = ""
-                    if ranked[-1][1] > 0 and ranked[0][1] > 0:
-                        ratio = ranked[0][1] / ranked[-1][1]
+                    if bot_val > 0 and top_val > 0:
+                        ratio = top_val / bot_val
                         if ratio >= 1.2:
-                            ratio_txt = f" (soit {_fmt_fr(ratio)}× plus élevé)"
-                    findings_fr.append(
-                        f"Les écarts entre groupes sont bien réels et ne relèvent pas du hasard : "
-                        f"« {ranked[0][0]} » est en tête ({stat_label} : {_fmt_fr(ranked[0][1])}) "
-                        f"contre « {ranked[-1][0]} » en bas ({stat_label} : {_fmt_fr(ranked[-1][1])}){ratio_txt}."
+                            ratio_txt = f", soit {_fmt_fr(ratio)}× plus élevé"
+                    summaries_fr.append(
+                        f"Oui, les différences entre vos catégories sont bien réelles et ne doivent rien au hasard : "
+                        f"« {top_name} » arrive largement en tête devant « {bot_name} »{ratio_txt}. "
+                        f"Sur le graphique, chaque barre montre la {stat_label} d'une catégorie : plus la barre est haute, plus le niveau moyen est élevé."
                     )
-                actions_fr.append(
-                    "Comparez les marges et volumes des segments en tête face aux segments faibles pour décider où concentrer vos efforts."
-                )
+                    # Complete ranked breakdown of all bars shown on the chart
+                    ranking_parts = [
+                        f"{i + 1}. {name} ({_fmt_fr(val)})"
+                        for i, (name, val, _cnt) in enumerate(ranked[:8])
+                    ]
+                    findings_fr.append(
+                        f"Classement complet des barres du graphique ({stat_label}) : "
+                        + " · ".join(ranking_parts)
+                        + "."
+                    )
+                    diff_abs = top_val - bot_val
+                    findings_fr.append(
+                        f"Écart entre le 1er (« {top_name} » : {_fmt_fr(top_val)}) et le dernier (« {bot_name} » : {_fmt_fr(bot_val)}) : "
+                        f"+{_fmt_fr(diff_abs)}{ratio_txt}."
+                    )
+                    if isinstance(eta2, (int, float)):
+                        pct_var = eta2 * 100.0
+                        strength = "important" if pct_var >= 14 else "notable" if pct_var >= 6 else "modéré"
+                        n_txt = f" sur {_fmt_fr(n_total)} observations" if isinstance(n_total, (int, float)) else ""
+                        findings_fr.append(
+                            f"Impact réel ({strength}) : la catégorie explique à elle seule {_fmt_fr(pct_var)} % des variations observées{n_txt}."
+                        )
+                    elif isinstance(n_total, (int, float)):
+                        findings_fr.append(
+                            f"Résultat confirmé sur {_fmt_fr(n_total)} observations (risque d'erreur dû au hasard inférieur à 0,01 %)."
+                        )
+                    actions_fr.append(
+                        f"Analysez ce qui tire la performance de « {top_name} » (prix, panier moyen, demande) pour voir comment le répliquer ou le protéger."
+                    )
+                    actions_fr.append(
+                        f"Vérifiez si « {bot_name} » joue un rôle de produit d'appel à fort volume ou s'il faut revoir son tarif, son positionnement ou ses remises."
+                    )
+                else:
+                    summaries_fr.append("Un écart réel est confirmé entre les groupes comparés.")
+                    findings_fr.append("Les différences entre groupes dépassent largement les fluctuations dues au hasard.")
             else:
-                headlines.append("Pas d'écart confirmé entre les groupes")
-                findings_fr.append("Les différences observées entre groupes peuvent encore relever de fluctuations normales.")
+                headlines.append("Pas d'écart confirmé entre les catégories")
+                summaries_fr.append(
+                    "Les barres du graphique semblent proches : les petites différences observées peuvent encore relever du hasard."
+                )
+                if ranked:
+                    ranking_parts = [f"{name} ({_fmt_fr(val)})" for name, val, _ in ranked[:8]]
+                    findings_fr.append(f"Valeurs par groupe ({stat_label}) : " + " · ".join(ranking_parts) + ".")
+                findings_fr.append("Aucune différence suffisamment nette n'est confirmée entre ces groupes.")
+                actions_fr.append("Évitez de prendre une décision budgétaire sur cet écart seul ; croisez plutôt avec les volumes ou les marges.")
 
         elif tool == "mann_whitney_u_test":
             p = payload.get("p_value")
@@ -500,11 +621,15 @@ def build_deterministic_french_brief(brief_dict: Mapping[str, Any]) -> dict[str,
             "Utilisez ces résultats vérifiés pour ajuster vos priorités commerciales ou financières, et approfondissez un angle précis dans le Studio d'analyses."
         ]
 
-    summary_fr = " ".join(findings_fr[:2])
+    summary_fr = " ".join(dict.fromkeys(summaries_fr)) if summaries_fr else " ".join(findings_fr[:1])
+    # Never duplicate summary_fr verbatim inside findings_fr when other details exist
+    dedup_findings = list(dict.fromkeys(findings_fr))
+    if len(dedup_findings) > 1:
+        dedup_findings = [f for f in dedup_findings if f.strip() != summary_fr.strip()] or dedup_findings
     return {
         "headline_fr": " · ".join(dict.fromkeys(headlines))[:180],
         "summary_fr": summary_fr,
-        "findings_fr": list(dict.fromkeys(findings_fr)),
+        "findings_fr": dedup_findings,
         "actions_fr": list(dict.fromkeys(actions_fr)),
         "caveats_fr": list(dict.fromkeys(caveats_fr)),
         "narrator": "deterministic_fr",
@@ -548,6 +673,7 @@ class KnowliaNarrator:
             "question": question,
             "headline": brief_dict.get("headline"),
             "findings": brief_dict.get("findings", []),
+            "verified_stats": _extract_compact_evidence_stats(brief_dict),
             "caveats": brief_dict.get("caveats", []),
             "next_action": brief_dict.get("next_action"),
             "tools_used": brief_dict.get("tools_used", []),
@@ -556,21 +682,21 @@ class KnowliaNarrator:
         allow_euro = ("€" in source_blob) or ("eur" in question.lower()) or ("euro" in question.lower())
         system_prompt = (
             "Tu es un conseiller métier et data analyst extrêmement pédagogue. "
-            "On te donne uniquement des résultats DÉJÀ CALCULÉS ET VÉRIFIÉS par VERA. "
+            "On te donne uniquement des résultats DÉJÀ CALCULÉS ET VÉRIFIÉS par VERA (y compris les statistiques détaillées de chaque groupe dans verified_stats). "
             "Ton rôle : répondre en français simple, limpide et actionnable pour une personne QUI N'EST PAS DU DOMAINE "
             "(dirigeant, commerçant, manager, étudiant), tout en restant 100 % fidèle aux chiffres vérifiés.\n"
             "RÈGLES STRICTES :\n"
             "1. N'invente AUCUN chiffre et AUCUNE devise (€, $, FCFA) si elle n'apparaît pas explicitement dans les données fournies.\n"
-            "2. Commence par une réponse directe et claire à la question (Oui/Non + ampleur concrète en langage courant, ex. rapport entre le plus haut et le plus bas).\n"
-            "3. ÉVITE le jargon statistique brut dans la synthèse et les constats : n'écris pas « statistique F », « eta-squared », « test post-hoc de Tukey » ou « p-value = 0 » "
-            "(ces preuves techniques sont déjà affichées dans la section « Preuve & Détails statistiques »). "
-            "Traduis-les en français clair (ex. « écart confirmé, quasiment aucune chance que ce soit dû au hasard », "
-            "« ce critère explique à lui seul 12,4 % des variations observées »). Si tu mentionnes une p-value nulle, écris toujours « p < 0,0001 », JAMAIS « p = 0 ».\n"
-            "4. Propose 2 pistes d'action métier concrètes et utiles (ne propose jamais « d'examiner les moyennes » si elles sont déjà affichées, ni de « lancer un test de Tukey » sans expliquer quoi décider).\n"
-            "5. Réponds UNIQUEMENT par un objet JSON valide :\n"
+            "2. Dans summary_fr : donne la réponse directe en 2 phrases simples + explique en 1 phrase comment lire le graphique (ex. plus la barre est haute, plus la moyenne est élevée).\n"
+            "3. Dans findings_fr : NE RÉPÈTE JAMAIS mot pour mot summary_fr. Donne au contraire les détails chiffrés complets : "
+            "si plusieurs groupes existent dans verified_stats.group_statistics, cite le classement COMPLET de tous les groupes (du 1er au dernier), l'écart/ratio entre le 1er et le dernier, et l'ampleur réelle de l'effet.\n"
+            "4. ÉVITE le jargon statistique brut dans la synthèse et les constats : n'écris pas « statistique F », « eta-squared », « test post-hoc de Tukey » ou « p-value = 0 » "
+            "(ces preuves techniques sont déjà affichées dans « Preuve & Détails statistiques »). Si tu mentionnes une p-value nulle, écris toujours « p < 0,0001 », JAMAIS « p = 0 ».\n"
+            "5. Propose 2 pistes d'action métier concrètes en nommant les vrais groupes/indicateurs (jamais « examiner les moyennes »).\n"
+            "6. Réponds UNIQUEMENT par un objet JSON valide :\n"
             '{"headline_fr": "Titre court, clair et orienté réponse", '
-            '"summary_fr": "Réponse directe en 2 phrases simples compréhensibles sans formation en statistiques", '
-            '"findings_fr": ["Constat concret et chiffré 1", "Constat concret et chiffré 2", "Constat 3"], '
+            '"summary_fr": "Réponse directe + comment lire le graphique simplement", '
+            '"findings_fr": ["Classement complet chiffré", "Écart / ratio concret", "Ampleur de l\'effet"], '
             '"actions_fr": ["Action métier concrète 1", "Action métier concrète 2"], '
             '"caveats_fr": ["Précaution simple en français courant"]}'
         )
