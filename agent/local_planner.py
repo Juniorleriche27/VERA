@@ -84,7 +84,12 @@ class LocalIntentPlanner:
             else {"time_column": time_col, "value_column": metric_col}
         )
 
-        intents = ToolCatalogSelector._investigation_intents(q_norm, roles)
+        intents = set(ToolCatalogSelector._investigation_intents(q_norm, roles))
+        if group_col and (
+            _normalize(group_col) in q_norm
+            or any(w in q_norm for w in ("par categorie", "par segment", "par pays", "par canal", "par produit", "par region"))
+        ):
+            intents.add("groups")
         date_match = _ISO_DATE_RE.search(question)
         traces: list[ToolCallTrace] = []
 
